@@ -331,6 +331,40 @@ static void ts_mmi_queued_resume(struct ts_mmi_dev *touch_cdev)
 	dev_info(DEV_MMI, "%s: done\n", __func__);
 }
 
+/*
+ * Used by TS_MMI_SET_GESTURES to bring a stopped IC up and back down so the
+ * new gesture mask is programmed. Mirrors what the panel event handler does
+ * around DISPLAY_ON / DISPLAY_OFF on this tree.
+ */
+static void ts_mmi_queued_power_on(struct ts_mmi_dev *touch_cdev)
+{
+	int ret = 0;
+
+	if (NEED_TO_SET_POWER) {
+		TRY_TO_CALL(power, TS_MMI_POWER_ON);
+		dev_dbg(DEV_MMI, "%s: touch powered on\n", __func__);
+	} else if (touch_cdev->pdata.reset &&
+		touch_cdev->mdata->reset) {
+		dev_dbg(DEV_MMI, "%s: resetting...\n", __func__);
+		TRY_TO_CALL(reset, TS_MMI_RESET_HARD);
+	}
+	if (NEED_TO_SET_PINCTRL)
+		TRY_TO_CALL(pinctrl, TS_MMI_PINCTL_ON);
+	atomic_set(&touch_cdev->resume_should_stop, 0);
+}
+
+static void ts_mmi_queued_power_off(struct ts_mmi_dev *touch_cdev)
+{
+	int ret = 0;
+
+	if (NEED_TO_SET_PINCTRL)
+		TRY_TO_CALL(pinctrl, TS_MMI_PINCTL_OFF);
+	if (NEED_TO_SET_POWER) {
+		TRY_TO_CALL(power, TS_MMI_POWER_OFF);
+		dev_dbg(DEV_MMI, "%s: touch powered off\n", __func__);
+	}
+}
+
 static void ts_mmi_worker_func(struct work_struct *w)
 {
 	struct delayed_work *dw =
@@ -398,6 +432,17 @@ static void ts_mmi_worker_func(struct work_struct *w)
 		case TS_MMI_DO_LIQUID_DETECTION:
 				TRY_TO_CALL(update_liquid_detect_mode, touch_cdev->lpd_state);
 				break;
+
+		case TS_MMI_SET_GESTURES:
+			if (!atomic_read(&touch_cdev->touch_stopped))
+				break;
+
+			ts_mmi_queued_power_on(touch_cdev);
+			ts_mmi_queued_resume(touch_cdev);
+			ts_mmi_panel_off(touch_cdev);
+			ts_mmi_queued_power_off(touch_cdev);
+
+			break;
 
 		default:
 			dev_dbg(DEV_MMI, "%s: unknown command %d\n", __func__, cmd);
