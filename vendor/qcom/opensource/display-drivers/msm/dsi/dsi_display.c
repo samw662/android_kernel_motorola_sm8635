@@ -263,6 +263,10 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 		bl_temp = panel->bl_config.dimming_bl_lut->mapped_bl[bl_temp];
 	}
 
+	/* Motorola CTWO panels use the requested level directly. */
+	if (of_property_match_string(of_root, "model", "ctwo") >= 0)
+		bl_temp = bl_lvl;
+
 	if (bl_temp > panel->bl_config.bl_max_level)
 		bl_temp = panel->bl_config.bl_max_level;
 
