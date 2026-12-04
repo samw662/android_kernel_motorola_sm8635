@@ -1885,6 +1885,27 @@ int dsi_ctrl_hw_cmn_wait_for_cmd_mode_mdp_idle(struct dsi_ctrl_hw *ctrl)
 	return rc;
 }
 
+int dsi_ctrl_hw_cmn_wait_for_cmd_dma_idle(struct dsi_ctrl_hw *ctrl)
+{
+	const u32 cmd_mode_dma_busy = BIT(1);
+	u32 status;
+
+	return DSI_READ_POLL_TIMEOUT(ctrl, DSI_STATUS, status,
+			!(status & cmd_mode_dma_busy), 10, 5000);
+}
+
+int dsi_ctrl_hw_cmn_ack_cmd_dma_done(struct dsi_ctrl_hw *ctrl)
+{
+	const u32 dma_done = BIT(0);
+	/* Status is W1C on even bits. Preserve enable masks on odd bits. */
+	const u32 irq_enable = 0xaaaaaaaa;
+	u32 status = DSI_R32(ctrl, DSI_INT_CTRL);
+
+	DSI_W32(ctrl, DSI_INT_CTRL, (status & irq_enable) | dma_done);
+	wmb(); /* Order the acknowledge before reading the completion latch. */
+	return (DSI_R32(ctrl, DSI_INT_CTRL) & dma_done) ? -EIO : 0;
+}
+
 void dsi_ctrl_hw_cmn_hs_req_sel(struct dsi_ctrl_hw *ctrl, bool sel_phy)
 {
 	u32 reg = 0;

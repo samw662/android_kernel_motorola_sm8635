@@ -3348,15 +3348,17 @@ static int dsi_display_wake_up(struct dsi_display *display)
 	return 0;
 }
 
-static int dsi_display_broadcast_cmd(struct dsi_display *display, struct dsi_cmd_desc *cmd)
+static int dsi_display_broadcast_cmd(struct dsi_display *display,
+		struct dsi_cmd_desc *cmd, bool sync)
 {
-	int rc = 0;
+	int rc = 0, finish_rc;
+	unsigned long prepared = 0, triggered = 0;
 	struct dsi_display_ctrl *ctrl, *m_ctrl;
 	int i;
 	u32 flags = 0;
 
 	if (phy_pll_bypass(display))
-		return 0;
+		return sync ? -EOPNOTSUPP : 0;
 
 	/*
 	 * 1. Setup commands in FIFO
@@ -3373,11 +3375,14 @@ static int dsi_display_broadcast_cmd(struct dsi_display *display, struct dsi_cmd
 		if (rc) {
 			DSI_ERR("[%s] prepare for cmd transfer failed,rc=%d\n",
 				   display->name, rc);
+			if (sync)
+				goto error;
 			if (ctrl != m_ctrl)
 				dsi_ctrl_transfer_unprepare(m_ctrl->ctrl, flags |
 						DSI_CTRL_CMD_BROADCAST_MASTER);
 			return rc;
 		}
+		prepared |= BIT(i);
 	}
 
 	cmd->ctrl_flags |= DSI_CTRL_CMD_BROADCAST_MASTER;
@@ -3407,6 +3412,8 @@ static int dsi_display_broadcast_cmd(struct dsi_display *display, struct dsi_cmd
 			       display->name, rc);
 			goto error;
 		}
+		if (cmd->ctrl_flags & DSI_CTRL_CMD_LAST_COMMAND)
+			triggered |= BIT(i);
 	}
 
 	rc = dsi_ctrl_cmd_tx_trigger(m_ctrl->ctrl, cmd->ctrl_flags | DSI_CTRL_CMD_BROADCAST_MASTER);
@@ -3415,6 +3422,8 @@ static int dsi_display_broadcast_cmd(struct dsi_display *display, struct dsi_cmd
 		       display->name, rc);
 		goto error;
 	}
+	if (cmd->ctrl_flags & DSI_CTRL_CMD_LAST_COMMAND)
+		triggered |= BIT(display->cmd_master_idx);
 
 error:
 	display_for_each_ctrl(i, display) {
@@ -3422,7 +3431,17 @@ error:
 		flags = cmd->ctrl_flags;
 		if (ctrl == m_ctrl)
 			flags |= DSI_CTRL_CMD_BROADCAST_MASTER;
-		dsi_ctrl_transfer_unprepare(ctrl->ctrl, flags);
+		if (!sync) {
+			dsi_ctrl_transfer_unprepare(ctrl->ctrl, flags);
+		} else if ((prepared & BIT(i)) &&
+			   (rc || (flags & DSI_CTRL_CMD_LAST_COMMAND))) {
+			finish_rc = dsi_ctrl_transfer_finish_sync(ctrl->ctrl, flags,
+					triggered & BIT(i));
+			if (!rc)
+				rc = finish_rc;
+		} else if (prepared & BIT(i)) {
+			dsi_ctrl_transfer_unprepare(ctrl->ctrl, flags);
+		}
 	}
 
 	return rc;
@@ -3482,25 +3501,28 @@ static int dsi_host_detach(struct mipi_dsi_host *host,
 	return 0;
 }
 
-int dsi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd)
+static int dsi_host_transfer_cmd(struct mipi_dsi_host *host,
+		struct dsi_cmd_desc *cmd, bool sync)
 {
 	struct dsi_display *display;
 	struct dsi_display_ctrl *ctrl;
-	int i, rc = 0;
+	int i, rc = 0, finish_rc;
 
 	if (!host || !cmd) {
 		DSI_ERR("Invalid params\n");
-		return 0;
+		return sync ? -EINVAL : 0;
 	}
 
 	display = to_dsi_display(host);
 
 	if (phy_pll_bypass(display))
-		return 0;
+		return sync ? -EOPNOTSUPP : 0;
 
 	/* Avoid sending DCS commands when ESD recovery is pending */
 	if (atomic_read(&display->panel->esd_recovery_pending)) {
 		DSI_DEBUG("ESD recovery pending\n");
+		if (sync)
+			return -EAGAIN;
 		display_for_each_ctrl(i, display) {
 			ctrl = &display->ctrl[i];
 			if ((!ctrl) || (!ctrl->ctrl))
@@ -3529,6 +3551,10 @@ int dsi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd)
 	}
 
 	dsi_display_set_cmd_tx_ctrl_flags(display, cmd);
+	if (sync) {
+		cmd->ctrl_flags &= ~DSI_CTRL_CMD_ASYNC_WAIT;
+		cmd->ctrl_flags |= DSI_CTRL_CMD_SYNC;
+	}
 
 	/*
 	 * Wait until any previous broadcast commands with ASYNC waits have been scheduled
@@ -3542,7 +3568,7 @@ int dsi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd)
 	}
 
 	if (cmd->ctrl_flags & DSI_CTRL_CMD_BROADCAST) {
-		rc = dsi_display_broadcast_cmd(display, cmd);
+		rc = dsi_display_broadcast_cmd(display, cmd, sync);
 		if (rc) {
 			DSI_ERR("[%s] cmd broadcast failed, rc=%d\n", display->name, rc);
 			goto error;
@@ -3560,10 +3586,48 @@ int dsi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd)
 		if (rc)
 			DSI_ERR("[%s] cmd transfer failed, rc=%d\n", display->name, rc);
 
-		dsi_ctrl_transfer_unprepare(display->ctrl[idx].ctrl, cmd->ctrl_flags);
+		if (!sync) {
+			dsi_ctrl_transfer_unprepare(display->ctrl[idx].ctrl, cmd->ctrl_flags);
+		} else if (rc || (cmd->ctrl_flags & DSI_CTRL_CMD_LAST_COMMAND)) {
+			finish_rc = dsi_ctrl_transfer_finish_sync(display->ctrl[idx].ctrl,
+					cmd->ctrl_flags, !rc);
+			if (!rc)
+				rc = finish_rc;
+		} else {
+			dsi_ctrl_transfer_unprepare(display->ctrl[idx].ctrl, cmd->ctrl_flags);
+		}
 	}
 
 error:
+	return rc;
+}
+
+int dsi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd)
+{
+	return dsi_host_transfer_cmd(host, cmd, false);
+}
+
+int dsi_host_transfer_sync(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd)
+{
+	struct dsi_display *display;
+	struct dsi_ctrl *ctrl;
+	int i, rc;
+
+	if (!host || !cmd)
+		return -EINVAL;
+
+	rc = dsi_host_transfer_cmd(host, cmd, true);
+	if (!rc)
+		return 0;
+
+	/* Preparation can fail before the final packet of a batch. */
+	display = to_dsi_display(host);
+	display_for_each_ctrl(i, display) {
+		ctrl = display->ctrl[i].ctrl;
+		if (ctrl && (ctrl->pending_cmd_flags & DSI_CTRL_CMD_SYNC))
+			dsi_ctrl_transfer_finish_sync(ctrl, ctrl->pending_cmd_flags,
+					false);
+	}
 	return rc;
 }
 
