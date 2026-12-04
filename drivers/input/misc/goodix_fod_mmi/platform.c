@@ -23,6 +23,7 @@
 #include <linux/err.h>
 
 #include "gf_spi.h"
+#include "gf_trace.h"
 
 #if defined(USE_SPI_BUS)
 #include <linux/spi/spi.h>
@@ -180,6 +181,7 @@ int gf_power_on(struct gf_dev *gf_dev)
 {
 	int rc = 0;
 
+	trace_goodix_fod_control("power_on", false, gf_dev->power_enabled, 0);
 	if (!gf_dev->power_enabled) {
 		if(gf_dev->rgltr_ctrl_support && !IS_ERR_OR_NULL(gf_dev->pwr_supply)) {
 			rc = regulator_enable(gf_dev->pwr_supply);
@@ -197,6 +199,7 @@ int gf_power_on(struct gf_dev *gf_dev)
 		}
 	}
 out:
+	trace_goodix_fod_control("power_on", true, gf_dev->power_enabled, rc);
 	return rc;
 }
 
@@ -204,6 +207,7 @@ int gf_power_off(struct gf_dev *gf_dev)
 {
 	int rc = 0;
 
+	trace_goodix_fod_control("power_off", false, gf_dev->power_enabled, 0);
 	if (gf_dev->power_enabled) {
 		if (gf_dev->rgltr_ctrl_support  && !IS_ERR_OR_NULL(gf_dev->pwr_supply)) {
 			rc = regulator_disable(gf_dev->pwr_supply);
@@ -218,6 +222,7 @@ int gf_power_off(struct gf_dev *gf_dev)
 		gf_dev->power_enabled = 0;
 	}
 out:
+	trace_goodix_fod_control("power_off", true, gf_dev->power_enabled, rc);
 	return rc;
 }
 
@@ -230,6 +235,7 @@ int gf_hw_reset(struct gf_dev *gf_dev, unsigned int delay_ms)
 		return -ENODEV;
 	}
 	pr_warn(" goodix: %s : gf_hw_reset \n", __func__);
+	trace_goodix_fod_control("reset", false, delay_ms, 0);
 	rc = gpio_direction_output(gf_dev->reset_gpio, 0);
 	if (rc)
 		goto out;
@@ -238,6 +244,7 @@ int gf_hw_reset(struct gf_dev *gf_dev, unsigned int delay_ms)
 	gpio_set_value(gf_dev->reset_gpio, 1);
 	mdelay(delay_ms);
 out:
+	trace_goodix_fod_control("reset", true, delay_ms, rc);
 	return rc;
 }
 

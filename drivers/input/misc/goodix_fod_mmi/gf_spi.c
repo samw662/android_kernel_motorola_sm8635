@@ -45,6 +45,8 @@
 #include <linux/mmi_relay.h>
 #endif
 #include "gf_spi.h"
+#define CREATE_TRACE_POINTS
+#include "gf_trace.h"
 
 #if defined(USE_SPI_BUS)
 #include <linux/spi/spi.h>
@@ -119,6 +121,7 @@ static void gf_set_irq_wake(struct gf_dev *gf_dev, bool enable)
 	else
 		dev_warn_ratelimited(&gf_dev->spi->dev, "IRQ wake %d failed: %d\n",
 				     enable, ret);
+	trace_goodix_fod_control("wake", true, enable, ret);
 }
 
 static int gf_enable_irq(struct gf_dev *gf_dev)
@@ -131,6 +134,7 @@ static int gf_enable_irq(struct gf_dev *gf_dev)
 	if (!gf_dev->irq_enabled) {
 		enable_irq(gf_dev->irq);
 		gf_dev->irq_enabled = 1;
+		trace_goodix_fod_control("irq", true, 1, 0);
 	}
 	return 0;
 }
@@ -143,6 +147,7 @@ static void gf_disable_irq(struct gf_dev *gf_dev)
 	if (gf_dev->irq_enabled) {
 		disable_irq(gf_dev->irq);
 		gf_dev->irq_enabled = 0;
+		trace_goodix_fod_control("irq", true, 0, 0);
 	}
 	gf_set_irq_wake(gf_dev, false);
 }
@@ -639,6 +644,7 @@ static irqreturn_t gf_irq(int irq, void *handle)
 	struct device *dev = &gf_dev->spi->dev;
 	char msg = GF_NET_EVENT_IRQ;
 
+	trace_goodix_fod_irq(irq);
 	pm_wakeup_event(dev, WAKELOCK_HOLD_TIME);
 
 	sendnlmsg(&msg);

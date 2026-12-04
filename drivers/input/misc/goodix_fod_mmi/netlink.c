@@ -21,6 +21,7 @@
 #include <net/sock.h>
 #include <net/netlink.h>
 #include "gf_spi.h"
+#include "gf_trace.h"
 
 #define NETLINK_TEST 25
 #define MAX_MSGSIZE 32
@@ -38,6 +39,7 @@ int sendnlmsg(char *msg)
 	if (!msg)
 		return -EINVAL;
 
+	trace_goodix_fod_notify(*msg, false, 0);
 	if (!nl_sk || !listener) {
 		ret = -ENODEV;
 		goto out;
@@ -68,6 +70,7 @@ int sendnlmsg(char *msg)
 		ret = 0;
 
 out:
+	trace_goodix_fod_notify(*msg, true, ret);
 	return ret;
 }
 
