@@ -230,6 +230,7 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 		void *display, u32 bl_lvl)
 {
 	struct dsi_display *dsi_display = display;
+	const struct device_node *panel_node;
 	struct dsi_panel *panel;
 	u32 bl_scale, bl_scale_sv;
 	u64 bl_temp;
@@ -262,6 +263,18 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 			bl_temp, panel->bl_config.dimming_bl_lut->mapped_bl[bl_temp]);
 		bl_temp = panel->bl_config.dimming_bl_lut->mapped_bl[bl_temp];
 	}
+
+	/* CTWO VTDR6126 panels use the requested DBV directly. */
+	panel_node = panel->panel_of_node;
+	if (of_node_name_eq(panel_node,
+			    "qcom,mdss_dsi_mot_csot_vtdr6126_667_1220x2712_dsc_vid_v1") ||
+	    of_node_name_eq(panel_node,
+			    "qcom,mdss_dsi_mot_csot_vtdr6126_667_1220x2712_dsc_vid_v2") ||
+	    of_node_name_eq(panel_node,
+			    "qcom,mdss_dsi_mot_csot_vtdr6126_667_1220x2712_dsc_vid_v3") ||
+	    of_node_name_eq(panel_node,
+			    "qcom,mdss_dsi_mot_csot_vtdr6126_667_1220x2712_dsc_vid_v4"))
+		bl_temp = bl_lvl;
 
 	if (bl_temp > panel->bl_config.bl_max_level)
 		bl_temp = panel->bl_config.bl_max_level;
