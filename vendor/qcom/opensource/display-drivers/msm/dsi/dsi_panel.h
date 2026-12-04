@@ -113,6 +113,9 @@ struct dsi_panel_lhbm_config {
 	bool applied_valid;
 	bool mode_changing;
 	bool power_uncertain;
+	/* Ownership and pending LHBM off are protected by panel_lock. */
+	struct drm_file *owner;
+	bool needs_off;
 	u32 dc_hybird_threshold;
 	u32 dbv_level;
 	u32 alpha_reg;
@@ -426,6 +429,10 @@ int dsi_panel_dfps_send_cmd(struct dsi_panel *panel,
 
 int dsi_panel_set_param(struct dsi_panel *panel,
 			struct msm_param_info *param_info);
+int dsi_panel_get_hbm(struct dsi_panel *panel, u32 *value);
+int dsi_panel_lhbm_session(struct dsi_panel *panel, struct drm_file *file, u32 op);
+void dsi_panel_lhbm_close(struct dsi_panel *panel, struct drm_file *file);
+void dsi_panel_lhbm_retry_cleanup_locked(struct dsi_panel *panel);
 
 int dsi_panel_post_enable(struct dsi_panel *panel);
 

@@ -688,7 +688,7 @@ static int dsi_panel_mot_wait_for_fps(struct dsi_panel *panel)
 static int dsi_panel_set_backlight_mode(struct dsi_panel *panel, u32 bl_lvl,
 		bool sync);
 
-int dsi_panel_set_param(struct dsi_panel *panel,
+static int dsi_panel_set_param_locked(struct dsi_panel *panel,
 			struct msm_param_info *param_info)
 {
 	struct dsi_panel_mot_param *param;
@@ -696,19 +696,10 @@ int dsi_panel_set_param(struct dsi_panel *panel,
 	bool hbm, sync;
 	int rc = 0;
 
-	if (!panel || !param_info ||
-	    (unsigned int)param_info->param_idx >= PARAM_ID_NUM ||
-	    param_info->value < 0)
-		return -EINVAL;
+	lockdep_assert_held(&panel->panel_lock);
 
 	hbm = param_info->param_idx == PARAM_HBM_ID;
 	sync = hbm && (panel->panel_hbm_fod || panel->lhbm_config.enable);
-	if (hbm && param_info->value == 2) {
-		rc = dsi_panel_mot_wait_for_fps(panel);
-		if (rc)
-			return rc;
-	}
-	mutex_lock(&panel->panel_lock);
 	param = &panel->param_cmds[param_info->param_idx];
 	if (!param->supported) {
 		rc = -EOPNOTSUPP;
@@ -748,8 +739,11 @@ int dsi_panel_set_param(struct dsi_panel *panel,
 		if (rc)
 			goto out;
 	}
-	if (sync)
+	if (sync) {
 		panel->lhbm_config.applied_valid = false;
+		if (param_info->value == 2)
+			panel->lhbm_config.needs_off = true;
+	}
 	rc = dsi_panel_mot_tx_cmd_set(panel, set, sync);
 	if (rc)
 		goto out;
@@ -760,13 +754,179 @@ int dsi_panel_set_param(struct dsi_panel *panel,
 		if (rc)
 			goto out;
 	}
-	if (sync)
+	if (sync) {
 		panel->lhbm_config.applied_valid = true;
+		if (!param_info->value || !panel->lhbm_config.owner)
+			panel->lhbm_config.needs_off = false;
+	}
 	if (param_info->param_idx == PARAM_DC_ID)
 		panel->dc_state = param_info->value;
 out:
+	return rc;
+}
+
+static int dsi_panel_lhbm_cleanup_locked(struct dsi_panel *panel)
+{
+	struct msm_param_info off = { .param_idx = PARAM_HBM_ID };
+	int rc;
+
+	lockdep_assert_held(&panel->panel_lock);
+
+	if (!panel->lhbm_config.needs_off)
+		return 0;
+
+	if (panel->power_mode != SDE_MODE_DPMS_ON ||
+	    panel->lhbm_config.power_uncertain)
+		rc = -EAGAIN;
+	else
+		rc = dsi_panel_set_param_locked(panel, &off);
+	if (rc)
+		panel->lhbm_config.applied_valid = false;
+	return rc;
+}
+
+void dsi_panel_lhbm_retry_cleanup_locked(struct dsi_panel *panel)
+{
+	int rc = dsi_panel_lhbm_cleanup_locked(panel);
+
+	if (rc)
+		pr_warn_ratelimited("%s: LHBM cleanup deferred: %d\n", panel->name, rc);
+}
+
+int dsi_panel_set_param(struct dsi_panel *panel, struct msm_param_info *param_info)
+{
+	struct dsi_panel_lhbm_config *lhbm;
+	bool hbm;
+	int rc;
+
+	if (!panel || !param_info ||
+	    (unsigned int)param_info->param_idx >= PARAM_ID_NUM ||
+	    param_info->value < 0)
+		return -EINVAL;
+
+	lhbm = &panel->lhbm_config;
+	hbm = param_info->param_idx == PARAM_HBM_ID;
+	if (hbm && param_info->value == 2) {
+		rc = dsi_panel_mot_wait_for_fps(panel);
+		if (rc)
+			return rc;
+	}
+
+	mutex_lock(&panel->panel_lock);
+	if (hbm && lhbm->owner) {
+		if (lhbm->owner != param_info->file) {
+			rc = -EBUSY;
+			goto out;
+		}
+		if (param_info->value != 0 && param_info->value != 2) {
+			rc = -EINVAL;
+			goto out;
+		}
+		if (panel->power_mode != SDE_MODE_DPMS_ON || lhbm->power_uncertain) {
+			rc = -EAGAIN;
+			goto out;
+		}
+	}
+	if (hbm && lhbm->needs_off &&
+	    (!lhbm->owner || !lhbm->applied_valid)) {
+		rc = dsi_panel_lhbm_cleanup_locked(panel);
+		if (rc)
+			goto out;
+	}
+	rc = dsi_panel_set_param_locked(panel, param_info);
+out:
 	mutex_unlock(&panel->panel_lock);
 	return rc;
+}
+
+int dsi_panel_get_hbm(struct dsi_panel *panel, u32 *value)
+{
+	int rc = 0;
+
+	mutex_lock(&panel->panel_lock);
+	if (!(panel->panel_hbm_fod || panel->lhbm_config.enable) ||
+	    !panel->param_cmds[PARAM_HBM_ID].supported) {
+		rc = -EOPNOTSUPP;
+	} else if (!panel->panel_initialized || !panel->panel_send_cmd) {
+		rc = -ENODEV;
+	} else if (panel->power_mode != SDE_MODE_DPMS_ON ||
+		   panel->lhbm_config.power_uncertain ||
+		   atomic_read(&panel->esd_recovery_pending) ||
+		   panel->lhbm_config.mode_changing ||
+		   !panel->lhbm_config.applied_valid) {
+		rc = -EAGAIN;
+	} else {
+		*value = panel->param_cmds[PARAM_HBM_ID].value;
+	}
+	mutex_unlock(&panel->panel_lock);
+	return rc;
+}
+
+int dsi_panel_lhbm_session(struct dsi_panel *panel, struct drm_file *file, u32 op)
+{
+	struct dsi_panel_lhbm_config *lhbm = &panel->lhbm_config;
+	int rc = 0;
+
+	if (!file)
+		return -EINVAL;
+
+	mutex_lock(&panel->panel_lock);
+	switch (op) {
+	case DRM_LHBM_SESSION_ACQUIRE:
+		if (!panel->panel_hbm_fod || !panel->param_cmds[PARAM_HBM_ID].supported) {
+			rc = -EOPNOTSUPP;
+			break;
+		}
+		if (lhbm->owner) {
+			rc = lhbm->owner == file ? -EALREADY : -EBUSY;
+			break;
+		}
+		if (!panel->panel_initialized || !panel->panel_send_cmd) {
+			rc = -ENODEV;
+			break;
+		}
+		if (panel->power_mode != SDE_MODE_DPMS_ON || lhbm->mode_changing ||
+		    lhbm->power_uncertain || atomic_read(&panel->esd_recovery_pending)) {
+			rc = -EAGAIN;
+			break;
+		}
+		/* Establish off if the previous hardware state is unknown. */
+		if (!lhbm->applied_valid)
+			lhbm->needs_off = true;
+		rc = dsi_panel_lhbm_cleanup_locked(panel);
+		if (rc)
+			break;
+		if (panel->param_cmds[PARAM_HBM_ID].value == 2) {
+			rc = -EBUSY;
+			break;
+		}
+		lhbm->owner = file;
+		break;
+	case DRM_LHBM_SESSION_RELEASE:
+		if (lhbm->owner != file) {
+			rc = -EPERM;
+			break;
+		}
+		rc = dsi_panel_lhbm_cleanup_locked(panel);
+		if (!rc)
+			lhbm->owner = NULL;
+		break;
+	default:
+		rc = -EINVAL;
+		break;
+	}
+	mutex_unlock(&panel->panel_lock);
+	return rc;
+}
+
+void dsi_panel_lhbm_close(struct dsi_panel *panel, struct drm_file *file)
+{
+	mutex_lock(&panel->panel_lock);
+	if (panel->lhbm_config.owner == file) {
+		dsi_panel_lhbm_retry_cleanup_locked(panel);
+		panel->lhbm_config.owner = NULL;
+	}
+	mutex_unlock(&panel->panel_lock);
 }
 
 static int dsi_panel_pinctrl_deinit(struct dsi_panel *panel)
@@ -5363,6 +5523,7 @@ int dsi_panel_set_lp1(struct dsi_panel *panel)
 	}
 
 	mutex_lock(&panel->panel_lock);
+	dsi_panel_lhbm_retry_cleanup_locked(panel);
 	if (!panel->panel_initialized)
 		goto exit;
 
@@ -5401,6 +5562,7 @@ int dsi_panel_set_lp2(struct dsi_panel *panel)
 	}
 
 	mutex_lock(&panel->panel_lock);
+	dsi_panel_lhbm_retry_cleanup_locked(panel);
 	if (!panel->panel_initialized)
 		goto exit;
 
@@ -5450,8 +5612,11 @@ exit:
 	panel->lhbm_config.power_uncertain = rc != 0;
 	if (rc || panel->power_mode != SDE_MODE_DPMS_ON)
 		panel->lhbm_config.applied_valid = false;
-	if (!rc)
+	if (!rc) {
 		panel->power_mode = SDE_MODE_DPMS_ON;
+		if (!panel->lhbm_config.applied_valid)
+			dsi_panel_lhbm_retry_cleanup_locked(panel);
+	}
 	mutex_unlock(&panel->panel_lock);
 	return rc;
 }
@@ -5862,6 +6027,8 @@ int dsi_panel_post_enable(struct dsi_panel *panel)
 	if (panel->panel_hbm_dim_off)
 		rc = dsi_panel_mot_tx_cmd_set(panel,
 					  &panel->hbm_dim_off_cmd, false);
+	if (!rc)
+		dsi_panel_lhbm_retry_cleanup_locked(panel);
 error:
 	mutex_unlock(&panel->panel_lock);
 	return rc;
@@ -5903,6 +6070,7 @@ int dsi_panel_disable(struct dsi_panel *panel)
 	}
 
 	mutex_lock(&panel->panel_lock);
+	dsi_panel_lhbm_retry_cleanup_locked(panel);
 
 	/* Avoid sending panel off commands when ESD recovery is underway */
 	if (!atomic_read(&panel->esd_recovery_pending)) {

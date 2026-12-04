@@ -1796,7 +1796,29 @@ static int msm_ioctl_set_panel_feature(struct drm_device *dev, void *data,
 	kms = priv->kms;
 	if (!kms || !kms->funcs || !kms->funcs->set_panel_feature)
 		return -EOPNOTSUPP;
-	return kms->funcs->set_panel_feature(kms, *info);
+	return kms->funcs->set_panel_feature(kms, *info, file_priv);
+}
+
+static int msm_ioctl_get_panel_feature(struct drm_device *dev, void *data,
+		struct drm_file *file_priv)
+{
+	struct msm_drm_private *priv = dev->dev_private;
+	struct msm_kms *kms = priv ? priv->kms : NULL;
+
+	if (!kms || !kms->funcs || !kms->funcs->get_panel_feature)
+		return -EOPNOTSUPP;
+	return kms->funcs->get_panel_feature(kms, data);
+}
+
+static int msm_ioctl_lhbm_session(struct drm_device *dev, void *data,
+		struct drm_file *file_priv)
+{
+	struct msm_drm_private *priv = dev->dev_private;
+	struct msm_kms *kms = priv ? priv->kms : NULL;
+
+	if (!kms || !kms->funcs || !kms->funcs->lhbm_session)
+		return -EOPNOTSUPP;
+	return kms->funcs->lhbm_session(kms, file_priv, *(__u32 *)data);
 }
 
 static const struct drm_ioctl_desc msm_ioctls[] = {
@@ -1814,6 +1836,9 @@ static const struct drm_ioctl_desc msm_ioctls[] = {
 			DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MSM_DISPLAY_HINT, msm_ioctl_display_hint_ops,
 			DRM_UNLOCKED),
+	DRM_IOCTL_DEF_DRV(GET_PANEL_FEATURE, msm_ioctl_get_panel_feature,
+			DRM_UNLOCKED),
+	DRM_IOCTL_DEF_DRV(LHBM_SESSION, msm_ioctl_lhbm_session, DRM_UNLOCKED),
 	DRM_IOCTL_DEF_DRV(SET_PANEL_FEATURE, msm_ioctl_set_panel_feature,
 			DRM_UNLOCKED),
 };

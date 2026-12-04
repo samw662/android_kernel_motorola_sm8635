@@ -8103,15 +8103,18 @@ int dsi_display_set_mode(struct dsi_display *display,
 	}
 
 	mutex_lock(&display->panel->panel_lock);
+	dsi_panel_lhbm_retry_cleanup_locked(display->panel);
 	display->panel->lhbm_config.mode_changing = true;
 	mutex_unlock(&display->panel->panel_lock);
 	rc = dsi_display_set_mode_sub(display, &adj_mode, flags);
 	mutex_lock(&display->panel->panel_lock);
 	display->panel->lhbm_config.mode_changing = false;
-	if (!rc)
+	if (!rc) {
 		memcpy(display->panel->cur_mode, &adj_mode, sizeof(adj_mode));
-	else
+		dsi_panel_lhbm_retry_cleanup_locked(display->panel);
+	} else {
 		display->panel->lhbm_config.applied_valid = false;
+	}
 	mutex_unlock(&display->panel->panel_lock);
 	if (rc) {
 		DSI_ERR("[%s] failed to set mode\n", display->name);

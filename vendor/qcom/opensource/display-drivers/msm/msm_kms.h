@@ -146,7 +146,10 @@ struct msm_kms_funcs {
 			u32 hdisplay, u32 *num_dsc);
 	bool (*in_trusted_vm)(const struct msm_kms *kms);
 	int (*set_panel_feature)(const struct msm_kms *kms,
-			 struct panel_param_info param_info);
+			 struct panel_param_info param_info, struct drm_file *file);
+	int (*get_panel_feature)(const struct msm_kms *kms,
+			struct panel_param_info *param_info);
+	int (*lhbm_session)(const struct msm_kms *kms, struct drm_file *file, u32 op);
 };
 
 struct msm_kms {
