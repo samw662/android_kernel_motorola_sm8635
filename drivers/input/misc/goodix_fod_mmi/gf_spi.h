@@ -165,12 +165,14 @@ struct gf_dev {
 	int pwr_load[1];
 	int irq;
 	int irq_enabled;
+	bool irq_wake_enabled;
 	int clk_enabled;
 	int power_enabled;
 #ifdef GF_FASYNC
 	struct fasync_struct *async;
 #endif
 	struct notifier_block notifier;
+	bool notifier_registered;
 	char fb_black;
 #if defined(CONFIG_GOODIX_DRM_PANEL_NOTIFICATIONS)
 	struct drm_panel *active_panel;

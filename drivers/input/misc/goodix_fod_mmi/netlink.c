@@ -25,57 +25,56 @@
 #define NETLINK_TEST 25
 #define MAX_MSGSIZE 32
 
-static int pid = -1;
+static u32 portid;
 static struct sock *nl_sk;
 
 int sendnlmsg(char *msg)
 {
 	struct sk_buff *skb;
 	struct nlmsghdr *nlh;
-	int len = NLMSG_SPACE(MAX_MSGSIZE);
-	int ret = 0;
+	u32 listener = READ_ONCE(portid);
+	int ret;
 
-	if (!msg || !nl_sk || !pid)
-		return -ENODEV;
+	if (!msg)
+		return -EINVAL;
 
-	skb = alloc_skb(len, GFP_ATOMIC);
-	if (!skb)
-		return -ENOMEM;
+	if (!nl_sk || !listener) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	skb = alloc_skb(NLMSG_SPACE(MAX_MSGSIZE), GFP_ATOMIC);
+	if (!skb) {
+		ret = -ENOMEM;
+		goto out;
+	}
 
 	nlh = nlmsg_put(skb, 0, 0, 0, MAX_MSGSIZE, 0);
 	if (!nlh) {
 		kfree_skb(skb);
-		return -EMSGSIZE;
+		ret = -EMSGSIZE;
+		goto out;
 	}
 
 	NETLINK_CB(skb).portid = 0;
 	NETLINK_CB(skb).dst_group = 0;
 
-	memcpy(NLMSG_DATA(nlh), msg, sizeof(char));
-	pr_debug("send message: %d\n", *(char *)NLMSG_DATA(nlh));
+	memset(nlmsg_data(nlh), 0, MAX_MSGSIZE);
+	*(char *)nlmsg_data(nlh) = *msg;
+	pr_debug("send message: %d\n", *msg);
 
-	ret = netlink_unicast(nl_sk, skb, pid, MSG_DONTWAIT);
+	ret = netlink_unicast(nl_sk, skb, listener, MSG_DONTWAIT);
 	if (ret > 0)
 		ret = 0;
 
+out:
 	return ret;
 }
 
-static void nl_data_ready(struct sk_buff *__skb)
+static void nl_data_ready(struct sk_buff *skb)
 {
-	struct sk_buff *skb;
-	struct nlmsghdr *nlh;
-	char str[100];
-
-	skb = skb_get(__skb);
-	if (skb->len >= NLMSG_SPACE(0)) {
-		nlh = nlmsg_hdr(skb);
-
-		memcpy(str, NLMSG_DATA(nlh), sizeof(str));
-		pid = nlh->nlmsg_pid;
-	}
-
-	kfree_skb(skb);
+	if (nlmsg_ok(nlmsg_hdr(skb), skb->len))
+		WRITE_ONCE(portid, NETLINK_CB(skb).portid);
 }
 
 
@@ -95,7 +94,7 @@ int netlink_init(void)
 
 	if (!nl_sk) {
 		pr_err("create netlink socket error\n");
-		return 1;
+		return -ENOMEM;
 	}
 
 	return 0;

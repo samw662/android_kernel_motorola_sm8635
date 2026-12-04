@@ -50,10 +50,10 @@ int gf_parse_dts(struct gf_dev *gf_dev)
 	}
 	if (gf_dev->rgltr_ctrl_support) {
 		gf_dev->pwr_supply = regulator_get(dev, "fp,vdd");
-		if (IS_ERR_OR_NULL(gf_dev->pwr_supply)) {
+		if (IS_ERR(gf_dev->pwr_supply)) {
+			rc = PTR_ERR(gf_dev->pwr_supply);
 			gf_dev->pwr_supply = NULL;
-			gf_dev->rgltr_ctrl_support = 0;
-			pr_warn("goodix Unable to get fp,vdd");
+			return dev_err_probe(dev, rc, "failed to get fp,vdd\n");
 		} else {
 			rc = of_property_read_u32_array(np, "fp,voltage-range", gf_dev->pwr_voltage_range, 2);
 			if (rc) {
@@ -80,10 +80,17 @@ int gf_parse_dts(struct gf_dev *gf_dev)
 				pr_err("goodix: failed to request pwr gpio, rc = %d\n", rc);
 				goto err_pwr;
 			}
-			gpio_direction_output(gf_dev->pwr_gpio, 1);
+			rc = gpio_direction_output(gf_dev->pwr_gpio, 1);
+			if (rc)
+				goto err_reset;
 		}
 	}
-	gf_power_on(gf_dev);
+	rc = gf_power_on(gf_dev);
+	if (rc) {
+		if (gpio_is_valid(gf_dev->pwr_gpio))
+			gpio_set_value_cansleep(gf_dev->pwr_gpio, 0);
+		goto err_reset;
+	}
 	gf_dev->reset_gpio = of_get_named_gpio(np, "fp-gpio-reset", 0);
 	if (gf_dev->reset_gpio < 0) {
 		pr_err("goodix: failed to get reset gpio!\n");
@@ -95,7 +102,9 @@ int gf_parse_dts(struct gf_dev *gf_dev)
 		pr_err("goodix: failed to request reset gpio, rc = %d\n", rc);
 		goto err_reset;
 	}
-	gpio_direction_output(gf_dev->reset_gpio, 1);
+	rc = gpio_direction_output(gf_dev->reset_gpio, 1);
+	if (rc)
+		goto err_irq;
 
 	gf_dev->irq_gpio = of_get_named_gpio(np, "fp-gpio-irq", 0);
 	if (gf_dev->irq_gpio < 0) {
@@ -108,8 +117,9 @@ int gf_parse_dts(struct gf_dev *gf_dev)
 		pr_err("goodix: failed to request irq gpio, rc = %d\n", rc);
 		goto err_irq;
 	}
-	gpio_direction_input(gf_dev->irq_gpio);
-	return rc;
+	rc = gpio_direction_input(gf_dev->irq_gpio);
+	if (!rc)
+		return 0;
 err_irq:
 	if (gpio_is_valid(gf_dev->reset_gpio)) {
 		devm_gpio_free(dev, gf_dev->reset_gpio);
@@ -169,13 +179,16 @@ void gf_cleanup(struct gf_dev *gf_dev)
 int gf_power_on(struct gf_dev *gf_dev)
 {
 	int rc = 0;
+
 	if (!gf_dev->power_enabled) {
 		if(gf_dev->rgltr_ctrl_support && !IS_ERR_OR_NULL(gf_dev->pwr_supply)) {
 			rc = regulator_enable(gf_dev->pwr_supply);
 			pr_warn("goodix:  %s : enable  pwr_supply return %d \n", __func__, rc);
+			if (rc)
+				goto out;
 		}
 		if (gpio_is_valid(gf_dev->pwr_gpio)) {
-			gpio_direction_output(gf_dev->pwr_gpio, 1);
+			gpio_set_value_cansleep(gf_dev->pwr_gpio, 1);
 			pr_warn(" goodix: %s : set  pwr_gpio:%d  1\n", __func__, gf_dev->pwr_gpio);
 		}
 		gf_dev->power_enabled = 1;
@@ -183,6 +196,7 @@ int gf_power_on(struct gf_dev *gf_dev)
 			usleep_range(11000,12000);
 		}
 	}
+out:
 	return rc;
 }
 
@@ -194,29 +208,37 @@ int gf_power_off(struct gf_dev *gf_dev)
 		if (gf_dev->rgltr_ctrl_support  && !IS_ERR_OR_NULL(gf_dev->pwr_supply)) {
 			rc = regulator_disable(gf_dev->pwr_supply);
 			pr_warn(" goodix: %s : disable  pwr_supply return %d \n", __func__, rc);
+			if (rc)
+				goto out;
 		}
 		if (gpio_is_valid(gf_dev->pwr_gpio)) {
-			gpio_direction_output(gf_dev->pwr_gpio, 0);
+			gpio_set_value_cansleep(gf_dev->pwr_gpio, 0);
 			pr_warn(" goodix: %s : set  pwr_gpio:%d 0 \n", __func__,gf_dev->pwr_gpio);
 		}
 		gf_dev->power_enabled = 0;
 	}
+out:
 	return rc;
 }
 
 int gf_hw_reset(struct gf_dev *gf_dev, unsigned int delay_ms)
 {
+	int rc;
+
 	if (!gf_dev) {
 		pr_err("Input buff is NULL.\n");
 		return -ENODEV;
 	}
 	pr_warn(" goodix: %s : gf_hw_reset \n", __func__);
-	gpio_direction_output(gf_dev->reset_gpio, 0);
+	rc = gpio_direction_output(gf_dev->reset_gpio, 0);
+	if (rc)
+		goto out;
 	gpio_set_value(gf_dev->reset_gpio, 0);
 	mdelay(3);
 	gpio_set_value(gf_dev->reset_gpio, 1);
 	mdelay(delay_ms);
-	return 0;
+out:
+	return rc;
 }
 
 int gf_irq_num(struct gf_dev *gf_dev)

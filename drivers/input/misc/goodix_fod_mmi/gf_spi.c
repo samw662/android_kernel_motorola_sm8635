@@ -106,38 +106,45 @@ struct FPS_data {
 } *fpsData;
 #endif
 /* Callers hold device_list_lock while changing the IRQ and wake state. */
-static int gf_enable_irq(struct gf_dev *gf_dev)
+static void gf_set_irq_wake(struct gf_dev *gf_dev, bool enable)
 {
 	int ret;
 
+	if (enable == gf_dev->irq_wake_enabled)
+		return;
+
+	ret = irq_set_irq_wake(gf_dev->irq, enable);
+	if (!ret)
+		gf_dev->irq_wake_enabled = enable;
+	else
+		dev_warn_ratelimited(&gf_dev->spi->dev, "IRQ wake %d failed: %d\n",
+				     enable, ret);
+}
+
+static int gf_enable_irq(struct gf_dev *gf_dev)
+{
 	if (gf_dev->irq < 0)
 		return -ENODEV;
-	if (gf_dev->irq_enabled)
-		return 0;
 
-	ret = enable_irq_wake(gf_dev->irq);
-	if (ret)
-		return ret;
-	enable_irq(gf_dev->irq);
-	gf_dev->irq_enabled = 1;
+	/* A wake vote is independent of delivery while the system is awake. */
+	gf_set_irq_wake(gf_dev, device_may_wakeup(&gf_dev->spi->dev));
+	if (!gf_dev->irq_enabled) {
+		enable_irq(gf_dev->irq);
+		gf_dev->irq_enabled = 1;
+	}
 	return 0;
 }
 
-static int gf_disable_irq(struct gf_dev *gf_dev)
+static void gf_disable_irq(struct gf_dev *gf_dev)
 {
-	int ret;
-
 	if (gf_dev->irq < 0)
-		return 0;
-	if (!gf_dev->irq_enabled)
-		return 0;
+		return;
 
-	ret = disable_irq_wake(gf_dev->irq);
-	if (ret)
-		return ret;
-	disable_irq(gf_dev->irq);
-	gf_dev->irq_enabled = 0;
-	return 0;
+	if (gf_dev->irq_enabled) {
+		disable_irq(gf_dev->irq);
+		gf_dev->irq_enabled = 0;
+	}
+	gf_set_irq_wake(gf_dev, false);
 }
 #ifdef MMI_RELAY_MODULE
 static int fps_mmi_relay_cb(struct notifier_block *self,
@@ -510,7 +517,7 @@ static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 	case GF_IOC_DISABLE_IRQ:
 		pr_debug("%s GF_IOC_DISABEL_IRQ\n", __func__);
-		retval = gf_disable_irq(gf_dev);
+		gf_disable_irq(gf_dev);
 		break;
 
 	case GF_IOC_ENABLE_IRQ:
@@ -520,7 +527,7 @@ static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 	case GF_IOC_RESET:
 		pr_debug("%s GF_IOC_RESET\n", __func__);
-		gf_hw_reset(gf_dev, 3);
+		retval = gf_hw_reset(gf_dev, 3);
 		break;
 
 	case GF_IOC_INPUT_KEY_EVENT:
@@ -566,12 +573,12 @@ static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 	case GF_IOC_ENABLE_POWER:
 		pr_debug("%s GF_IOC_ENABLE_POWER\n", __func__);
-		gf_power_on(gf_dev);
+		retval = gf_power_on(gf_dev);
 		break;
 
 	case GF_IOC_DISABLE_POWER:
 		pr_debug("%s GF_IOC_DISABLE_POWER\n", __func__);
-		gf_power_off(gf_dev);
+		retval = gf_power_off(gf_dev);
 		break;
 
 	case GF_IOC_ENTER_SLEEP_MODE:
@@ -628,10 +635,10 @@ static long gf_compat_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 static irqreturn_t gf_irq(int irq, void *handle)
 {
 #if defined(GF_NETLINK_ENABLE)
-	char msg = GF_NET_EVENT_IRQ;
-
 	struct gf_dev *gf_dev = handle;
 	struct device *dev = &gf_dev->spi->dev;
+	char msg = GF_NET_EVENT_IRQ;
+
 	pm_wakeup_event(dev, WAKELOCK_HOLD_TIME);
 
 	sendnlmsg(&msg);
@@ -664,11 +671,15 @@ static int gf_open(struct inode *inode, struct file *filp)
 		if (!gf_dev->users)
 			status = gf_enable_irq(gf_dev);
 		if (!status) {
+			status = gf_hw_reset(gf_dev, 3);
+			if (status && !gf_dev->users)
+				gf_disable_irq(gf_dev);
+		}
+		if (!status) {
 			gf_dev->users++;
 			filp->private_data = gf_dev;
 			nonseekable_open(inode, filp);
 			pr_info("Succeed to open device. irq = %d\n", gf_dev->irq);
-			gf_hw_reset(gf_dev, 3);
 		}
 	} else {
 		pr_info("No device for minor %d\n", iminor(inode));
@@ -702,9 +713,8 @@ static int gf_release(struct inode *inode, struct file *filp)
 	gf_dev->users--;
 	if (!gf_dev->users && gf_dev->irq >= 0) {
 		pr_info("disable_irq. irq = %d\n", gf_dev->irq);
-		status = gf_disable_irq(gf_dev);
-		if (!status)
-			gf_power_off(gf_dev);
+		gf_disable_irq(gf_dev);
+		status = gf_power_off(gf_dev);
 	}
 	mutex_unlock(&device_list_lock);
 	return status;
@@ -810,6 +820,20 @@ static struct notifier_block goodix_noti_block = {
 	.notifier_call = goodix_fb_state_chg_callback,
 };
 
+static void gf_unregister_display_notifier(struct gf_dev *gf_dev)
+{
+	if (!gf_dev->notifier_registered)
+		return;
+
+#if defined(CONFIG_GOODIX_DRM_PANEL_NOTIFICATIONS)
+	drm_panel_notifier_unregister(gf_dev->active_panel, &gf_dev->notifier);
+	gf_dev->active_panel = NULL;
+#else
+	fb_unregister_client(&gf_dev->notifier);
+#endif
+	gf_dev->notifier_registered = false;
+}
+
 static struct class *gf_class;
 #if defined(USE_SPI_BUS)
 static int gf_probe(struct spi_device *spi)
@@ -837,10 +861,13 @@ static int gf_probe(struct platform_device *pdev)
 	gf_dev->pwr_gpio = -EINVAL;
 	gf_dev->irq = -1;
 	gf_dev->irq_enabled = 0;
+	gf_dev->irq_wake_enabled = false;
+	gf_dev->notifier_registered = false;
 
 	gf_dev->fb_black = 0;
 
-	if (gf_parse_dts(gf_dev))
+	status = gf_parse_dts(gf_dev);
+	if (status)
 		goto error_hw;
 
 	/* If we can allocate a minor number, hook up this device.
@@ -912,12 +939,17 @@ static int gf_probe(struct platform_device *pdev)
 		pr_info("gf_probe drm_panel is NULL:  = %d\n", status);
 	}
 #else
-	fb_register_client(&gf_dev->notifier);
+	status = fb_register_client(&gf_dev->notifier);
 #endif
+	gf_dev->notifier_registered = !status;
 	gf_dev->irq = gf_irq_num(gf_dev);
+	if (gf_dev->irq < 0) {
+		status = gf_dev->irq;
+		goto err_irq;
+	}
 
 	status = request_threaded_irq(gf_dev->irq, NULL, gf_irq,
-			IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+			IRQF_TRIGGER_RISING | IRQF_ONESHOT | IRQF_NO_AUTOEN,
 			"gf", gf_dev);
 
 	if (status) {
@@ -925,9 +957,9 @@ static int gf_probe(struct platform_device *pdev)
 		goto err_irq;
 	}
 
-	/* request_threaded_irq() enables the line; no wake vote exists yet. */
-	disable_irq(gf_dev->irq);
-	device_init_wakeup(dev, true);
+	status = device_init_wakeup(dev, true);
+	if (status)
+		dev_warn(dev, "failed to initialize IRQ wakeup: %d\n", status);
 #ifdef MMI_RELAY_MODULE
 	fpsData = FPS_init(dev);
 #endif
@@ -950,6 +982,7 @@ err_sysfs:
 	free_irq(gf_dev->irq, gf_dev);
 	gf_dev->irq = -1;
 err_irq:
+	gf_unregister_display_notifier(gf_dev);
 	input_unregister_device(gf_dev->input);
 	gf_dev->input = NULL;
 #ifdef AP_CONTROL_CLK
@@ -986,7 +1019,6 @@ static int gf_remove(struct platform_device *pdev)
 {
 	struct gf_dev *gf_dev = &gf;
 	struct device *dev = &gf_dev->spi->dev;
-	int ret;
 
 	sysfs_remove_group(&dev->kobj, &attribute_group);
 	/* prevent new opens */
@@ -995,26 +1027,13 @@ static int gf_remove(struct platform_device *pdev)
 	device_destroy(gf_class, gf_dev->devt);
 	clear_bit(MINOR(gf_dev->devt), minors);
 	if (gf_dev->irq >= 0) {
-		if (gf_dev->irq_enabled) {
-			ret = disable_irq_wake(gf_dev->irq);
-			if (ret)
-				dev_warn(dev, "failed to disable IRQ wake: %d\n", ret);
-		}
+		gf_disable_irq(gf_dev);
 		free_irq(gf_dev->irq, gf_dev);
 		gf_dev->irq = -1;
-		gf_dev->irq_enabled = 0;
 	}
 	mutex_unlock(&device_list_lock);
 	device_init_wakeup(dev, false);
-#if defined(CONFIG_GOODIX_DRM_PANEL_NOTIFICATIONS)
-	if (gf_dev->active_panel)
-	{
-		drm_panel_notifier_unregister(gf_dev->active_panel, &gf_dev->notifier);
-		gf_dev->active_panel = NULL;
-	}
-#else
-	fb_unregister_client(&gf_dev->notifier);
-#endif
+	gf_unregister_display_notifier(gf_dev);
 	if (gf_dev->input != NULL) {
 		input_unregister_device(gf_dev->input);
 		gf_dev->input = NULL;
@@ -1062,41 +1081,46 @@ static int __init gf_init(void)
 	SPIDEV_MAJOR = status;
 	gf_class = class_create(THIS_MODULE, CLASS_NAME);
 	if (IS_ERR(gf_class)) {
-		unregister_chrdev(SPIDEV_MAJOR, gf_driver.driver.name);
+		unregister_chrdev(SPIDEV_MAJOR, CHRD_DRIVER_NAME);
 		pr_warn("Failed to create class.\n");
 		return PTR_ERR(gf_class);
 	}
+#ifdef GF_NETLINK_ENABLE
+	status = netlink_init();
+	if (status)
+		goto destroy_class;
+#endif
 #if defined(USE_PLATFORM_BUS)
 	status = platform_driver_register(&gf_driver);
 #elif defined(USE_SPI_BUS)
 	status = spi_register_driver(&gf_driver);
 #endif
-	if (status < 0) {
-		class_destroy(gf_class);
-		unregister_chrdev(SPIDEV_MAJOR, gf_driver.driver.name);
-		pr_warn("Failed to register SPI driver.\n");
-	}
+	if (!status)
+		return 0;
 
+	pr_warn("Failed to register Goodix driver: %d\n", status);
 #ifdef GF_NETLINK_ENABLE
-	netlink_init();
+	netlink_exit();
+destroy_class:
 #endif
-	pr_info("status = 0x%x\n", status);
-	return 0;
+	class_destroy(gf_class);
+	unregister_chrdev(SPIDEV_MAJOR, CHRD_DRIVER_NAME);
+	return status;
 }
 module_init(gf_init);
 
 static void __exit gf_exit(void)
 {
-#ifdef GF_NETLINK_ENABLE
-	netlink_exit();
-#endif
 #if defined(USE_PLATFORM_BUS)
 	platform_driver_unregister(&gf_driver);
 #elif defined(USE_SPI_BUS)
 	spi_unregister_driver(&gf_driver);
 #endif
+#ifdef GF_NETLINK_ENABLE
+	netlink_exit();
+#endif
 	class_destroy(gf_class);
-	unregister_chrdev(SPIDEV_MAJOR, gf_driver.driver.name);
+	unregister_chrdev(SPIDEV_MAJOR, CHRD_DRIVER_NAME);
 }
 module_exit(gf_exit);
 
