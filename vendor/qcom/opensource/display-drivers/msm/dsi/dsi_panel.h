@@ -109,6 +109,10 @@ struct dsi_panel_mot_param {
 
 struct dsi_panel_lhbm_config {
 	bool enable;
+	/* HBM param value confirmed by DSI, protected by panel_lock. */
+	bool applied_valid;
+	bool mode_changing;
+	bool power_uncertain;
 	u32 dc_hybird_threshold;
 	u32 dbv_level;
 	u32 alpha_reg;

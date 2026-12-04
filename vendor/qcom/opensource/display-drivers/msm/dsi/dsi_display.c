@@ -1035,11 +1035,13 @@ int dsi_display_check_status(struct drm_connector *connector, void *display,
 	}
 
 	/* Handle Panel failures during display disable sequence */
-	if (rc <=0)
+	if (rc <= 0) {
 		atomic_set(&panel->esd_recovery_pending, 1);
-	else
+		panel->lhbm_config.applied_valid = false;
+	} else {
 		/* Enable error interrupts post an ESD success */
 		dsi_display_toggle_error_interrupt_status(dsi_display, true);
+	}
 
 	dsi_display_clk_ctrl(dsi_display->dsi_clk_handle, DSI_ALL_CLKS, DSI_CLK_OFF);
 release_panel_lock:
@@ -1383,6 +1385,8 @@ int dsi_display_soft_reset(void *display)
 
 	dsi_display = display;
 
+	dsi_panel_acquire_panel_lock(dsi_display->panel);
+	dsi_display->panel->lhbm_config.applied_valid = false;
 	display_for_each_ctrl(i, dsi_display) {
 		ctrl = &dsi_display->ctrl[i];
 		rc = dsi_ctrl_soft_reset(ctrl->ctrl);
@@ -1392,6 +1396,7 @@ int dsi_display_soft_reset(void *display)
 			break;
 		}
 	}
+	dsi_panel_release_panel_lock(dsi_display->panel);
 
 	return rc;
 }
@@ -1444,9 +1449,7 @@ int dsi_display_set_power(struct drm_connector *connector,
 		rc = dsi_panel_set_lp2(display->panel);
 		break;
 	case SDE_MODE_DPMS_ON:
-		if ((display->panel->power_mode == SDE_MODE_DPMS_LP1) ||
-			(display->panel->power_mode == SDE_MODE_DPMS_LP2))
-			rc = dsi_panel_set_nolp(display->panel);
+		rc = dsi_panel_set_nolp(display->panel);
 		break;
 	case SDE_MODE_DPMS_OFF:
 	default:
@@ -1457,8 +1460,6 @@ int dsi_display_set_power(struct drm_connector *connector,
 	DSI_DEBUG("Power mode transition from %d to %d %s",
 			display->panel->power_mode, power_mode,
 			rc ? "failed" : "successful");
-	if (!rc)
-		display->panel->power_mode = power_mode;
 
 	return rc;
 }
@@ -8101,7 +8102,17 @@ int dsi_display_set_mode(struct dsi_display *display,
 		goto error;
 	}
 
+	mutex_lock(&display->panel->panel_lock);
+	display->panel->lhbm_config.mode_changing = true;
+	mutex_unlock(&display->panel->panel_lock);
 	rc = dsi_display_set_mode_sub(display, &adj_mode, flags);
+	mutex_lock(&display->panel->panel_lock);
+	display->panel->lhbm_config.mode_changing = false;
+	if (!rc)
+		memcpy(display->panel->cur_mode, &adj_mode, sizeof(adj_mode));
+	else
+		display->panel->lhbm_config.applied_valid = false;
+	mutex_unlock(&display->panel->panel_lock);
 	if (rc) {
 		DSI_ERR("[%s] failed to set mode\n", display->name);
 		goto error;
@@ -8115,7 +8126,6 @@ int dsi_display_set_mode(struct dsi_display *display,
 			timing.h_active, timing.v_active, timing.refresh_rate,
 			adj_mode.priv_info->clk_rate_hz);
 
-	memcpy(display->panel->cur_mode, &adj_mode, sizeof(adj_mode));
 error:
 	mutex_unlock(&display->display_lock);
 	return rc;
@@ -8992,8 +9002,13 @@ int dsi_display_enable(struct dsi_display *display)
 			return -EINVAL;
 		}
 
+		mutex_lock(&display->panel->panel_lock);
 		display->panel->panel_initialized = true;
 		display->panel->panel_send_cmd = true;
+		display->panel->power_mode = SDE_MODE_DPMS_ON;
+		display->panel->lhbm_config.power_uncertain = false;
+		display->panel->lhbm_config.applied_valid = false;
+		mutex_unlock(&display->panel->panel_lock);
 		DSI_DEBUG("cont splash enabled, display enable not required\n");
 		dsi_display_panel_id_notification(display);
 
@@ -9239,9 +9254,12 @@ int dsi_display_disable(struct dsi_display *display)
 
 	if (is_skip_op_required(display)) {
 		/* applicable only for trusted vm */
+		mutex_lock(&display->panel->panel_lock);
 		display->panel->panel_initialized = false;
 		display->panel->panel_send_cmd = false;
+		display->panel->lhbm_config.applied_valid = false;
 		display->panel->power_mode = SDE_MODE_DPMS_OFF;
+		mutex_unlock(&display->panel->panel_lock);
 	}
 	mutex_unlock(&display->display_lock);
 	SDE_EVT32(SDE_EVTLOG_FUNC_EXIT);
