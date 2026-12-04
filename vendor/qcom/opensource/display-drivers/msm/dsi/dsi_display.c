@@ -263,10 +263,6 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 		bl_temp = panel->bl_config.dimming_bl_lut->mapped_bl[bl_temp];
 	}
 
-	/* Motorola CTWO panels use the requested level directly. */
-	if (of_property_match_string(of_root, "model", "ctwo") >= 0)
-		bl_temp = bl_lvl;
-
 	if (bl_temp > panel->bl_config.bl_max_level)
 		bl_temp = panel->bl_config.bl_max_level;
 
@@ -1035,13 +1031,11 @@ int dsi_display_check_status(struct drm_connector *connector, void *display,
 	}
 
 	/* Handle Panel failures during display disable sequence */
-	if (rc <= 0) {
+	if (rc <=0)
 		atomic_set(&panel->esd_recovery_pending, 1);
-		panel->lhbm_config.applied_valid = false;
-	} else {
+	else
 		/* Enable error interrupts post an ESD success */
 		dsi_display_toggle_error_interrupt_status(dsi_display, true);
-	}
 
 	dsi_display_clk_ctrl(dsi_display->dsi_clk_handle, DSI_ALL_CLKS, DSI_CLK_OFF);
 release_panel_lock:
@@ -1385,8 +1379,6 @@ int dsi_display_soft_reset(void *display)
 
 	dsi_display = display;
 
-	dsi_panel_acquire_panel_lock(dsi_display->panel);
-	dsi_display->panel->lhbm_config.applied_valid = false;
 	display_for_each_ctrl(i, dsi_display) {
 		ctrl = &dsi_display->ctrl[i];
 		rc = dsi_ctrl_soft_reset(ctrl->ctrl);
@@ -1396,7 +1388,6 @@ int dsi_display_soft_reset(void *display)
 			break;
 		}
 	}
-	dsi_panel_release_panel_lock(dsi_display->panel);
 
 	return rc;
 }
@@ -1449,7 +1440,9 @@ int dsi_display_set_power(struct drm_connector *connector,
 		rc = dsi_panel_set_lp2(display->panel);
 		break;
 	case SDE_MODE_DPMS_ON:
-		rc = dsi_panel_set_nolp(display->panel);
+		if ((display->panel->power_mode == SDE_MODE_DPMS_LP1) ||
+			(display->panel->power_mode == SDE_MODE_DPMS_LP2))
+			rc = dsi_panel_set_nolp(display->panel);
 		break;
 	case SDE_MODE_DPMS_OFF:
 	default:
@@ -1460,6 +1453,8 @@ int dsi_display_set_power(struct drm_connector *connector,
 	DSI_DEBUG("Power mode transition from %d to %d %s",
 			display->panel->power_mode, power_mode,
 			rc ? "failed" : "successful");
+	if (!rc)
+		display->panel->power_mode = power_mode;
 
 	return rc;
 }
@@ -3349,17 +3344,15 @@ static int dsi_display_wake_up(struct dsi_display *display)
 	return 0;
 }
 
-static int dsi_display_broadcast_cmd(struct dsi_display *display,
-		struct dsi_cmd_desc *cmd, bool sync)
+static int dsi_display_broadcast_cmd(struct dsi_display *display, struct dsi_cmd_desc *cmd)
 {
-	int rc = 0, finish_rc;
-	unsigned long prepared = 0, triggered = 0;
+	int rc = 0;
 	struct dsi_display_ctrl *ctrl, *m_ctrl;
 	int i;
 	u32 flags = 0;
 
 	if (phy_pll_bypass(display))
-		return sync ? -EOPNOTSUPP : 0;
+		return 0;
 
 	/*
 	 * 1. Setup commands in FIFO
@@ -3376,14 +3369,11 @@ static int dsi_display_broadcast_cmd(struct dsi_display *display,
 		if (rc) {
 			DSI_ERR("[%s] prepare for cmd transfer failed,rc=%d\n",
 				   display->name, rc);
-			if (sync)
-				goto error;
 			if (ctrl != m_ctrl)
 				dsi_ctrl_transfer_unprepare(m_ctrl->ctrl, flags |
 						DSI_CTRL_CMD_BROADCAST_MASTER);
 			return rc;
 		}
-		prepared |= BIT(i);
 	}
 
 	cmd->ctrl_flags |= DSI_CTRL_CMD_BROADCAST_MASTER;
@@ -3413,8 +3403,6 @@ static int dsi_display_broadcast_cmd(struct dsi_display *display,
 			       display->name, rc);
 			goto error;
 		}
-		if (cmd->ctrl_flags & DSI_CTRL_CMD_LAST_COMMAND)
-			triggered |= BIT(i);
 	}
 
 	rc = dsi_ctrl_cmd_tx_trigger(m_ctrl->ctrl, cmd->ctrl_flags | DSI_CTRL_CMD_BROADCAST_MASTER);
@@ -3423,8 +3411,6 @@ static int dsi_display_broadcast_cmd(struct dsi_display *display,
 		       display->name, rc);
 		goto error;
 	}
-	if (cmd->ctrl_flags & DSI_CTRL_CMD_LAST_COMMAND)
-		triggered |= BIT(display->cmd_master_idx);
 
 error:
 	display_for_each_ctrl(i, display) {
@@ -3432,17 +3418,7 @@ error:
 		flags = cmd->ctrl_flags;
 		if (ctrl == m_ctrl)
 			flags |= DSI_CTRL_CMD_BROADCAST_MASTER;
-		if (!sync) {
-			dsi_ctrl_transfer_unprepare(ctrl->ctrl, flags);
-		} else if ((prepared & BIT(i)) &&
-			   (rc || (flags & DSI_CTRL_CMD_LAST_COMMAND))) {
-			finish_rc = dsi_ctrl_transfer_finish_sync(ctrl->ctrl, flags,
-					triggered & BIT(i));
-			if (!rc)
-				rc = finish_rc;
-		} else if (prepared & BIT(i)) {
-			dsi_ctrl_transfer_unprepare(ctrl->ctrl, flags);
-		}
+		dsi_ctrl_transfer_unprepare(ctrl->ctrl, flags);
 	}
 
 	return rc;
@@ -3502,28 +3478,25 @@ static int dsi_host_detach(struct mipi_dsi_host *host,
 	return 0;
 }
 
-static int dsi_host_transfer_cmd(struct mipi_dsi_host *host,
-		struct dsi_cmd_desc *cmd, bool sync)
+int dsi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd)
 {
 	struct dsi_display *display;
 	struct dsi_display_ctrl *ctrl;
-	int i, rc = 0, finish_rc;
+	int i, rc = 0;
 
 	if (!host || !cmd) {
 		DSI_ERR("Invalid params\n");
-		return sync ? -EINVAL : 0;
+		return 0;
 	}
 
 	display = to_dsi_display(host);
 
 	if (phy_pll_bypass(display))
-		return sync ? -EOPNOTSUPP : 0;
+		return 0;
 
 	/* Avoid sending DCS commands when ESD recovery is pending */
 	if (atomic_read(&display->panel->esd_recovery_pending)) {
 		DSI_DEBUG("ESD recovery pending\n");
-		if (sync)
-			return -EAGAIN;
 		display_for_each_ctrl(i, display) {
 			ctrl = &display->ctrl[i];
 			if ((!ctrl) || (!ctrl->ctrl))
@@ -3552,10 +3525,6 @@ static int dsi_host_transfer_cmd(struct mipi_dsi_host *host,
 	}
 
 	dsi_display_set_cmd_tx_ctrl_flags(display, cmd);
-	if (sync) {
-		cmd->ctrl_flags &= ~DSI_CTRL_CMD_ASYNC_WAIT;
-		cmd->ctrl_flags |= DSI_CTRL_CMD_SYNC;
-	}
 
 	/*
 	 * Wait until any previous broadcast commands with ASYNC waits have been scheduled
@@ -3569,7 +3538,7 @@ static int dsi_host_transfer_cmd(struct mipi_dsi_host *host,
 	}
 
 	if (cmd->ctrl_flags & DSI_CTRL_CMD_BROADCAST) {
-		rc = dsi_display_broadcast_cmd(display, cmd, sync);
+		rc = dsi_display_broadcast_cmd(display, cmd);
 		if (rc) {
 			DSI_ERR("[%s] cmd broadcast failed, rc=%d\n", display->name, rc);
 			goto error;
@@ -3587,48 +3556,10 @@ static int dsi_host_transfer_cmd(struct mipi_dsi_host *host,
 		if (rc)
 			DSI_ERR("[%s] cmd transfer failed, rc=%d\n", display->name, rc);
 
-		if (!sync) {
-			dsi_ctrl_transfer_unprepare(display->ctrl[idx].ctrl, cmd->ctrl_flags);
-		} else if (rc || (cmd->ctrl_flags & DSI_CTRL_CMD_LAST_COMMAND)) {
-			finish_rc = dsi_ctrl_transfer_finish_sync(display->ctrl[idx].ctrl,
-					cmd->ctrl_flags, !rc);
-			if (!rc)
-				rc = finish_rc;
-		} else {
-			dsi_ctrl_transfer_unprepare(display->ctrl[idx].ctrl, cmd->ctrl_flags);
-		}
+		dsi_ctrl_transfer_unprepare(display->ctrl[idx].ctrl, cmd->ctrl_flags);
 	}
 
 error:
-	return rc;
-}
-
-int dsi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd)
-{
-	return dsi_host_transfer_cmd(host, cmd, false);
-}
-
-int dsi_host_transfer_sync(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd)
-{
-	struct dsi_display *display;
-	struct dsi_ctrl *ctrl;
-	int i, rc;
-
-	if (!host || !cmd)
-		return -EINVAL;
-
-	rc = dsi_host_transfer_cmd(host, cmd, true);
-	if (!rc)
-		return 0;
-
-	/* Preparation can fail before the final packet of a batch. */
-	display = to_dsi_display(host);
-	display_for_each_ctrl(i, display) {
-		ctrl = display->ctrl[i].ctrl;
-		if (ctrl && (ctrl->pending_cmd_flags & DSI_CTRL_CMD_SYNC))
-			dsi_ctrl_transfer_finish_sync(ctrl, ctrl->pending_cmd_flags,
-					false);
-	}
 	return rc;
 }
 
@@ -8102,20 +8033,7 @@ int dsi_display_set_mode(struct dsi_display *display,
 		goto error;
 	}
 
-	mutex_lock(&display->panel->panel_lock);
-	dsi_panel_lhbm_retry_cleanup_locked(display->panel);
-	display->panel->lhbm_config.mode_changing = true;
-	mutex_unlock(&display->panel->panel_lock);
 	rc = dsi_display_set_mode_sub(display, &adj_mode, flags);
-	mutex_lock(&display->panel->panel_lock);
-	display->panel->lhbm_config.mode_changing = false;
-	if (!rc) {
-		memcpy(display->panel->cur_mode, &adj_mode, sizeof(adj_mode));
-		dsi_panel_lhbm_retry_cleanup_locked(display->panel);
-	} else {
-		display->panel->lhbm_config.applied_valid = false;
-	}
-	mutex_unlock(&display->panel->panel_lock);
 	if (rc) {
 		DSI_ERR("[%s] failed to set mode\n", display->name);
 		goto error;
@@ -8129,6 +8047,7 @@ int dsi_display_set_mode(struct dsi_display *display,
 			timing.h_active, timing.v_active, timing.refresh_rate,
 			adj_mode.priv_info->clk_rate_hz);
 
+	memcpy(display->panel->cur_mode, &adj_mode, sizeof(adj_mode));
 error:
 	mutex_unlock(&display->display_lock);
 	return rc;
@@ -8510,7 +8429,6 @@ static void dsi_display_unregister_error_handler(struct dsi_display *display)
 int dsi_display_prepare(struct dsi_display *display)
 {
 	int rc = 0;
-	bool panel_prepared = false;
 	struct dsi_display_mode *mode;
 
 	if (!display) {
@@ -8574,7 +8492,6 @@ int dsi_display_prepare(struct dsi_display *display)
 					display->name, rc);
 			goto error;
 		}
-		panel_prepared = true;
 	}
 
 	rc = dsi_display_clk_ctrl(display->dsi_clk_handle,
@@ -8669,8 +8586,7 @@ error_ctrl_clk_off:
 	(void)dsi_display_clk_ctrl(display->dsi_clk_handle,
 			DSI_CORE_CLK, DSI_CLK_OFF);
 error_panel_post_unprep:
-	if (panel_prepared)
-		(void)dsi_panel_post_unprepare(display->panel);
+	(void)dsi_panel_post_unprepare(display->panel);
 error:
 	mutex_unlock(&display->display_lock);
 	SDE_EVT32(SDE_EVTLOG_FUNC_EXIT);
@@ -8987,17 +8903,24 @@ int dsi_display_enable(struct dsi_display *display)
 	 * resource/trusted vm and hence we return early
 	 */
 	if (is_skip_op_required(display)) {
-		DSI_INFO("handoff splash=%d initialized=%d mode=%u Hz panel_fps=%u\n",
-			display->is_cont_splash_enabled,
-			display->panel->panel_initialized,
-			display->panel->cur_mode->timing.refresh_rate,
-			display->panel->dfps_caps.current_fps);
 
 		rc = dsi_display_config_ctrl_for_cont_splash(display);
 		if (rc && display->is_cont_splash_enabled) {
 			dsi_display_splash_res_cleanup(display);
 			return rc;
 		}
+		if (display->is_cont_splash_enabled &&
+		    display->panel->dfps_caps.dfps_send_cmd_support &&
+		    display->panel->cur_mode->timing.refresh_rate !=
+				display->panel->dfps_caps.panel_on_fps) {
+			rc = dsi_panel_dfps_send_cmd(display->panel,
+					 display->panel->cur_mode);
+			if (rc) {
+				dsi_display_splash_res_cleanup(display);
+				return rc;
+			}
+		}
+
 		rc = dsi_display_splash_res_cleanup(display);
 		if (rc) {
 			DSI_ERR("Continuous splash res cleanup failed, rc=%d\n",
@@ -9005,13 +8928,8 @@ int dsi_display_enable(struct dsi_display *display)
 			return -EINVAL;
 		}
 
-		mutex_lock(&display->panel->panel_lock);
 		display->panel->panel_initialized = true;
 		display->panel->panel_send_cmd = true;
-		display->panel->power_mode = SDE_MODE_DPMS_ON;
-		display->panel->lhbm_config.power_uncertain = false;
-		display->panel->lhbm_config.applied_valid = false;
-		mutex_unlock(&display->panel->panel_lock);
 		DSI_DEBUG("cont splash enabled, display enable not required\n");
 		dsi_display_panel_id_notification(display);
 
@@ -9021,8 +8939,6 @@ int dsi_display_enable(struct dsi_display *display)
 	mutex_lock(&display->display_lock);
 
 	mode = display->panel->cur_mode;
-	DSI_INFO("normal enable mode=%u Hz initialized=%d\n",
-		 mode->timing.refresh_rate, display->panel->panel_initialized);
 
 	if (mode->dsi_mode_flags & DSI_MODE_FLAG_DMS) {
 		rc = dsi_panel_post_switch(display->panel);
@@ -9054,7 +8970,6 @@ int dsi_display_enable(struct dsi_display *display)
 	if ((mode->priv_info->dsc_enabled ||
 			mode->priv_info->vdc_enabled) &&
 		!(mode->dsi_mode_flags & DSI_MODE_FLAG_DMS_FPS)) {
-		DSI_INFO("programming PPS at %u Hz\n", mode->timing.refresh_rate);
 		rc = dsi_panel_update_pps(display->panel);
 		if (rc) {
 			DSI_ERR("[%s] panel pps cmd update failed, rc=%d\n",
@@ -9257,12 +9172,9 @@ int dsi_display_disable(struct dsi_display *display)
 
 	if (is_skip_op_required(display)) {
 		/* applicable only for trusted vm */
-		mutex_lock(&display->panel->panel_lock);
 		display->panel->panel_initialized = false;
 		display->panel->panel_send_cmd = false;
-		display->panel->lhbm_config.applied_valid = false;
 		display->panel->power_mode = SDE_MODE_DPMS_OFF;
-		mutex_unlock(&display->panel->panel_lock);
 	}
 	mutex_unlock(&display->display_lock);
 	SDE_EVT32(SDE_EVTLOG_FUNC_EXIT);

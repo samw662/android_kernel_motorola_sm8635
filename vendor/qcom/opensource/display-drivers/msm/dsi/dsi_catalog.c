@@ -60,8 +60,6 @@ static void dsi_catalog_cmn_init(struct dsi_ctrl_hw *ctrl,
 	ctrl->ops.get_hw_version = dsi_ctrl_hw_cmn_get_hw_version;
 	ctrl->ops.wait_for_cmd_mode_mdp_idle =
 		dsi_ctrl_hw_cmn_wait_for_cmd_mode_mdp_idle;
-	ctrl->ops.wait_for_cmd_dma_idle = dsi_ctrl_hw_cmn_wait_for_cmd_dma_idle;
-	ctrl->ops.ack_cmd_dma_done = dsi_ctrl_hw_cmn_ack_cmd_dma_done;
 	ctrl->ops.setup_avr = dsi_ctrl_hw_cmn_setup_avr;
 	ctrl->ops.set_continuous_clk = dsi_ctrl_hw_cmn_set_continuous_clk;
 	ctrl->ops.wait4dynamic_refresh_done =

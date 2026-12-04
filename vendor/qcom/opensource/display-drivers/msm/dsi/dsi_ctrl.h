@@ -49,7 +49,6 @@
 #define DSI_CTRL_CMD_ASYNC_WAIT 0x200
 #define DSI_CTRL_CMD_SUBLINK0 0x400
 #define DSI_CTRL_CMD_SUBLINK1 0x800
-#define DSI_CTRL_CMD_SYNC 0x1000
 
 /* DSI embedded mode fifo size
  * If the command is greater than 256 bytes it is sent in non-embedded mode.
@@ -299,10 +298,6 @@ struct dsi_ctrl {
 	struct workqueue_struct *post_cmd_tx_workq;
 	bool post_tx_queued;
 	atomic_t dma_irq_trig;
-	atomic_t cmd_sync_error;
-	/* DMA may still complete after an error. Clear only after verified reset. */
-	bool cmd_dma_blocked;
-	bool cmd_sync_active;
 
 	/* Debug Information */
 	struct dentry *debugfs_root;
@@ -646,8 +641,6 @@ int dsi_ctrl_cmd_transfer(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd);
  *
  */
 void dsi_ctrl_transfer_unprepare(struct dsi_ctrl *dsi_ctrl, u32 flags);
-int dsi_ctrl_transfer_finish_sync(struct dsi_ctrl *dsi_ctrl, u32 flags,
-		bool triggered);
 
 /**
  * dsi_ctrl_cmd_tx_trigger() - Trigger a deferred command.

@@ -863,8 +863,6 @@ struct dsi_ctrl_hw_ops {
 	 * @ctrl:         Pointer to the controller host hardware.
 	 */
 	int (*wait_for_cmd_mode_mdp_idle)(struct dsi_ctrl_hw *ctrl);
-	int (*wait_for_cmd_dma_idle)(struct dsi_ctrl_hw *ctrl);
-	int (*ack_cmd_dma_done)(struct dsi_ctrl_hw *ctrl);
 
 	/**
 	 * hw.ops.set_continuous_clk() - Set continuous clock

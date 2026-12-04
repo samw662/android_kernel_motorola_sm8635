@@ -865,6 +865,5 @@ static inline bool dsi_is_type_cphy(struct dsi_host_common_cfg *cfg)
  * Return: error code.
  */
 int dsi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd);
-int dsi_host_transfer_sync(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd);
 
 #endif /* _DSI_DEFS_H_ */

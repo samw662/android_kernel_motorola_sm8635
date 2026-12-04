@@ -993,24 +993,9 @@ struct panel_param_info {
 #define DRM_SET_PANEL_FEATURE (DRM_COMMAND_END - 1)
 #define DRM_IOCTL_SET_PANEL_FEATURE \
 	DRM_IOWR(DRM_SET_PANEL_FEATURE, struct panel_param_info)
-/*
- * GET currently supports PARAM_HBM on a single DSI panel. The value reflects
- * completed DSI transmission (0: off, 1: HBM, 2: LHBM), not optical output.
- * An unavailable or indeterminate state is returned as an ioctl error.
- */
 #define DRM_GET_PANEL_FEATURE (DRM_COMMAND_END - 2)
 #define DRM_IOCTL_GET_PANEL_FEATURE \
 	DRM_IOWR(DRM_GET_PANEL_FEATURE, struct panel_param_info)
-
-/*
- * Optional LHBM ownership on a single DSI panel. Only SET on the acquiring
- * DRM file can change HBM while owned. Final close also releases ownership.
- * Explicit release fails and retains ownership if HBM off cannot be verified.
- */
-#define DRM_LHBM_SESSION_RELEASE 0
-#define DRM_LHBM_SESSION_ACQUIRE 1
-#define DRM_LHBM_SESSION (DRM_COMMAND_END - 3)
-#define DRM_IOCTL_LHBM_SESSION DRM_IOW(DRM_LHBM_SESSION, __u32)
 
 #if defined(__cplusplus)
 }

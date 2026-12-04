@@ -287,7 +287,6 @@ struct msm_param_info {
 	enum msm_param_id param_idx;
 	enum msm_mdp_conn_property param_conn_idx;
 	int value;
-	struct drm_file *file;
 };
 
 #define MSM_GPU_MAX_RINGS 4

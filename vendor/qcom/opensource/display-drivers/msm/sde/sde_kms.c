@@ -3971,7 +3971,7 @@ static bool sde_kms_in_trusted_vm(const struct msm_kms *kms)
 }
 
 static int sde_kms_set_panel_feature(const struct msm_kms *kms,
-				     struct panel_param_info info, struct drm_file *file)
+				     struct panel_param_info info)
 {
 	struct sde_kms *sde_kms;
 	struct dsi_display *display;
@@ -3984,7 +3984,6 @@ static int sde_kms_set_panel_feature(const struct msm_kms *kms,
 	param.param_idx = (enum msm_param_id)info.param_idx;
 	param.value = info.value;
 	param.param_conn_idx = CONNECTOR_PROP_COUNT;
-	param.file = file;
 	for (i = 0; i < sde_kms->dsi_display_count; i++) {
 		display = sde_kms->dsi_displays[i];
 		if (!display || !display->panel || !display->panel->panel_send_cmd)
@@ -3995,58 +3994,6 @@ static int sde_kms_set_panel_feature(const struct msm_kms *kms,
 			first_error = rc;
 	}
 	return first_error ? first_error : (applied ? 0 : -ENODEV);
-}
-
-/* The historical ioctl has no connector ID. Never guess on multi-panel devices. */
-static struct dsi_panel *sde_kms_single_dsi_panel(const struct msm_kms *kms)
-{
-	struct sde_kms *sde_kms = to_sde_kms(kms);
-	struct dsi_panel *panel = NULL;
-	struct dsi_display *display;
-	int i;
-
-	for (i = 0; i < sde_kms->dsi_display_count; i++) {
-		display = sde_kms->dsi_displays[i];
-		if (!display || !display->panel)
-			continue;
-		if (panel && panel != display->panel)
-			return ERR_PTR(-EOPNOTSUPP);
-		panel = display->panel;
-	}
-
-	return panel ?: ERR_PTR(-ENODEV);
-}
-
-static int sde_kms_get_panel_feature(const struct msm_kms *kms,
-		struct panel_param_info *info)
-{
-	struct dsi_panel *panel;
-
-	if (info->param_idx != PARAM_HBM)
-		return -EOPNOTSUPP;
-	panel = sde_kms_single_dsi_panel(kms);
-	return IS_ERR(panel) ? PTR_ERR(panel) : dsi_panel_get_hbm(panel, &info->value);
-}
-
-static int sde_kms_lhbm_session(const struct msm_kms *kms,
-		struct drm_file *file, u32 op)
-{
-	struct dsi_panel *panel = sde_kms_single_dsi_panel(kms);
-
-	return IS_ERR(panel) ? PTR_ERR(panel) : dsi_panel_lhbm_session(panel, file, op);
-}
-
-static void sde_kms_lhbm_postclose(struct msm_kms *kms, struct drm_file *file)
-{
-	struct sde_kms *sde_kms = to_sde_kms(kms);
-	struct dsi_display *display;
-	int i;
-
-	for (i = 0; i < sde_kms->dsi_display_count; i++) {
-		display = sde_kms->dsi_displays[i];
-		if (display && display->panel)
-			dsi_panel_lhbm_close(display->panel, file);
-	}
 }
 
 static int _sde_kms_null_commit(struct drm_device *dev,
@@ -4552,7 +4499,6 @@ static const struct msm_kms_funcs kms_funcs = {
 	.irq_uninstall   = sde_irq_uninstall,
 	.irq             = sde_irq,
 	.preclose        = sde_kms_preclose,
-	.postclose       = sde_kms_lhbm_postclose,
 	.lastclose       = sde_kms_lastclose,
 	.prepare_fence   = sde_kms_prepare_fence,
 	.prepare_commit  = sde_kms_prepare_commit,
@@ -4582,8 +4528,6 @@ static const struct msm_kms_funcs kms_funcs = {
 	.get_dsc_count = sde_kms_get_dsc_count,
 	.in_trusted_vm = sde_kms_in_trusted_vm,
 	.set_panel_feature = sde_kms_set_panel_feature,
-	.get_panel_feature = sde_kms_get_panel_feature,
-	.lhbm_session = sde_kms_lhbm_session,
 };
 
 static int _sde_kms_mmu_destroy(struct sde_kms *sde_kms)
