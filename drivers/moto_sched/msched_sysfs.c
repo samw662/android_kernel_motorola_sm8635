@@ -546,6 +546,7 @@ int moto_sched_proc_init(void)
 		sched_err("failed to create proc node moto_sched_enabled\n");
 		goto err_creat_moto_sched_enabled;
 	}
+	proc_set_user(proc_node, KUIDT_INIT(1000), GLOBAL_ROOT_GID);
 
 	proc_node = proc_create("ux_scene", 0666, d_moto_sched, &proc_ux_scene_fops);
 	if (!proc_node) {
