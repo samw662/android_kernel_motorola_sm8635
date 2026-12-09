@@ -8922,18 +8922,6 @@ int dsi_display_enable(struct dsi_display *display)
 			dsi_display_splash_res_cleanup(display);
 			return rc;
 		}
-		if (display->is_cont_splash_enabled &&
-		    display->panel->dfps_caps.dfps_send_cmd_support &&
-		    display->panel->cur_mode->timing.refresh_rate !=
-				display->panel->dfps_caps.panel_on_fps) {
-			rc = dsi_panel_dfps_send_cmd(display->panel,
-					 display->panel->cur_mode);
-			if (rc) {
-				dsi_display_splash_res_cleanup(display);
-				return rc;
-			}
-		}
-
 		rc = dsi_display_splash_res_cleanup(display);
 		if (rc) {
 			DSI_ERR("Continuous splash res cleanup failed, rc=%d\n",
