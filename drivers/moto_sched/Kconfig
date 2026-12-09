@@ -8,6 +8,16 @@ config MOTO_FUTEX_INHERIT
       Boost the futex owner for the blocked UX thread. This requires the
       missing futex task state and synchronized holder lifetime handling.
 
+config MOTO_SCHED_KWORKER
+    bool "Motorola task-context worker classification"
+    depends on SCHED_MOTO_UNFAIR
+    default n
+    help
+      Allow scheduler mask bit 10 to assign WALT MVP priority to bound
+      high-priority workers in task context. Classification depends on
+      the current task's policy, animator flag, launcher identity, and
+      WALT group membership. This option is intended for isolated validation.
+
 config MOTO_RWSEM_INHERIT
     tristate "rwsem inherit"
     depends on SCHED_MOTO_UNFAIR
@@ -21,6 +31,16 @@ config MOTO_MUTEX_INHERIT
     default n
     help
       boost mutex owner for the blocked ux thread.
+
+config MOTO_SCHED_IRQWTH
+    bool "Motorola interrupt-context worker classification"
+    depends on SCHED_MOTO_UNFAIR
+    default n
+    help
+      Allow scheduler mask bit 11 to assign WALT MVP priority to workers
+      classified while the IRQ or bottom-half count is set. The result
+      depends on the worker's Linux priority and whether the worker
+      is bound. This option is intended for isolated validation.
 
 config MOTO_ENABLE_MDPF
     tristate "Enable moto dynamic performance feature"

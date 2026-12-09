@@ -47,6 +47,49 @@ static inline bool task_in_top_app_group(struct task_struct *p)
 #endif
 }
 
+static int task_get_irqwth_mvp_prio(struct task_struct *p)
+{
+	size_t prefix_len;
+	bool unbound;
+
+	if (!IS_ENABLED(CONFIG_MOTO_SCHED_IRQWTH) || !irq_count() ||
+	    !is_enabled(UX_ENABLE_IRQWTH) || p->mm)
+		return UX_PRIO_INVALID;
+
+	prefix_len = str_has_prefix(p->comm, "kworker/");
+	if (!prefix_len)
+		return UX_PRIO_INVALID;
+
+	unbound = p->comm[prefix_len] == 'u';
+	if (p->prio == MAX_RT_PRIO)
+		return unbound ? UX_PRIO_OTHER : UX_PRIO_TOPAPP;
+	if (p->prio <= DEFAULT_PRIO && !unbound)
+		return UX_PRIO_OTHER;
+
+	return UX_PRIO_INVALID;
+}
+
+static int task_get_kworker_mvp_prio(struct task_struct *p)
+{
+	if (!IS_ENABLED(CONFIG_MOTO_SCHED_KWORKER) || irq_count() ||
+	    !is_enabled(UX_ENABLE_KWORKER) || p->mm ||
+	    p->prio != MAX_RT_PRIO || !str_has_prefix(p->comm, "kworker/") ||
+	    str_has_prefix(p->comm, "kworker/u"))
+		return UX_PRIO_INVALID;
+
+	if (task_has_rt_policy(current))
+		return UX_PRIO_TOPAPP;
+	if (task_has_ux_type(current, UX_TYPE_ANIMATOR))
+		return UX_PRIO_ANIMATOR;
+
+	/* Stock compares the current PID with the registered launcher TGID. */
+	if (current->pid == READ_ONCE(global_launcher_tgid) ||
+	    (current->prio < 111 && task_in_top_app_group(current)))
+		return UX_PRIO_TOPAPP;
+
+	return UX_PRIO_INVALID;
+}
+
 static inline bool task_in_ux_related_group(struct task_struct *p)
 {
 	int ux_type = task_get_ux_type(p);
@@ -173,6 +216,14 @@ int task_get_mvp_prio(struct task_struct *p, bool with_inherit)
 
 	if (p->prio < 100)
 		return UX_PRIO_INVALID;
+
+	prio = task_get_irqwth_mvp_prio(p);
+	if (prio != UX_PRIO_INVALID)
+		return prio;
+
+	prio = task_get_kworker_mvp_prio(p);
+	if (prio != UX_PRIO_INVALID)
+		return prio;
 
 	// perf daemon
 	if (ux_type & UX_TYPE_PERF_DAEMON)
