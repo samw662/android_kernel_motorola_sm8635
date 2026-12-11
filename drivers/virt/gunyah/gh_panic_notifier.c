@@ -17,14 +17,27 @@
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/qcom_scm.h>
+#include <linux/sysfs.h>
 #include <linux/gunyah/gh_dbl.h>
 #include <linux/gunyah/gh_panic_notifier.h>
 #include <linux/gunyah/gh_rm_drv.h>
 #include <linux/gunyah/gh_vm.h>
 #include <soc/qcom/secure_buffer.h>
 
-#define GH_RECOVERY_VM_MAX 2
 #define GH_PANIC_DBL_MASK				0x1
+
+static const struct {
+	enum gh_vm_names val;
+	const char *str;
+} recovery_name_to_vm_name[] = {
+	{GH_TRUSTED_VM, "trustedvm_recovery"},
+	{GH_OEM_VM, "oemvm_recovery"},
+};
+
+struct recovery_vm {
+	bool recovery;
+	struct device_attribute recovery_attr;
+};
 
 struct gh_panic_notifier_dev {
 	struct device *dev;
@@ -38,25 +51,13 @@ struct gh_panic_notifier_dev {
 	struct wakeup_source *ws;
 	struct notifier_block vm_nb;
 	struct notifier_block gh_panic_blk;
+	struct recovery_vm recovery_vms[ARRAY_SIZE(recovery_name_to_vm_name)];
 };
 
-const static struct {
-	enum gh_vm_names val;
-	const char *str;
-} recovery_name_to_vm_name[] = {
-	{GH_TRUSTED_VM, "trustedvm_recovery"},
-	{GH_OEM_VM, "oemvm_recovery"},
-};
-
-struct recovery_vm {
-	bool recovery;
-	struct device_attribute recovery_attr;
-};
-
-static struct recovery_vm *recovery_vms;
 SRCU_NOTIFIER_HEAD_STATIC(gh_panic_notifier);
 
-static inline struct recovery_vm *get_recovery_vm_from_vmid(gh_vmid_t vmid)
+static struct recovery_vm *get_recovery_vm_from_vmid(struct gh_panic_notifier_dev *gpnd,
+						     gh_vmid_t vmid)
 {
 	struct recovery_vm *vm = NULL;
 	enum gh_vm_names vm_name;
@@ -70,22 +71,7 @@ static inline struct recovery_vm *get_recovery_vm_from_vmid(gh_vmid_t vmid)
 
 	for (i = 0; i < ARRAY_SIZE(recovery_name_to_vm_name); ++i) {
 		if (recovery_name_to_vm_name[i].val == vm_name) {
-			vm = &recovery_vms[i];
-			break;
-		}
-	}
-
-	return vm;
-}
-
-static inline struct recovery_vm *get_recovery_vm_from_name(const char *str)
-{
-	struct recovery_vm *vm = NULL;
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(recovery_name_to_vm_name); ++i) {
-		if (!strcmp(str, recovery_name_to_vm_name[i].str)) {
-			vm = &recovery_vms[i];
+			vm = &gpnd->recovery_vms[i];
 			break;
 		}
 	}
@@ -403,13 +389,13 @@ static int gh_panic_notifier_vm_cb(struct notifier_block *nb, unsigned long cmd,
 		break;
 	case GH_VM_CRASH:
 		dev_err(gpnd->dev, "VM: %d Crashed!\n", *notify_vmid);
-		vm = get_recovery_vm_from_vmid(*notify_vmid);
+		vm = get_recovery_vm_from_vmid(gpnd, *notify_vmid);
 		if (!vm) {
 			dev_err(gpnd->dev, "Failed to get recovery vm for VM:%d!\n", *notify_vmid);
 			return NOTIFY_DONE;
 		}
 
-		if (!vm->recovery) {
+		if (!READ_ONCE(vm->recovery)) {
 			if (peer_vmid == *notify_vmid)
 				atomic_notifier_chain_unregister(&panic_notifier_list,
 									&gpnd->gh_panic_blk);
@@ -505,52 +491,52 @@ static int gh_panic_notifier_pvm_mem_probe(struct gh_panic_notifier_dev *gpnd)
 static ssize_t recovery_show(struct device *dev,
 			     struct device_attribute *attribute, char *buf)
 {
-	struct recovery_vm *vm;
+	struct recovery_vm *vm = container_of(attribute, struct recovery_vm, recovery_attr);
 
-	vm = get_recovery_vm_from_name(attribute->attr.name);
-	if (!vm)
-		return -EINVAL;
-
-	return sysfs_emit(buf, "%s\n",
-			vm->recovery ? "enabled" : "disabled");
+	return sysfs_emit(buf, "%s\n", READ_ONCE(vm->recovery) ? "enabled" : "disabled");
 }
 
 static ssize_t recovery_store(struct device *dev,
 			      struct device_attribute *attribute,
 			      const char *buf, size_t count)
 {
-	struct recovery_vm *vm;
-
-	vm = get_recovery_vm_from_name(attribute->attr.name);
-	if (!vm)
-		return -EINVAL;
+	struct recovery_vm *vm = container_of(attribute, struct recovery_vm, recovery_attr);
 
 	if (sysfs_streq(buf, "enabled"))
-		vm->recovery = true;
+		WRITE_ONCE(vm->recovery, true);
 	else if (sysfs_streq(buf, "disabled"))
-		vm->recovery = false;
+		WRITE_ONCE(vm->recovery, false);
 	else
 		return -EINVAL;
 
 	return count;
 }
 
-static int init_recovery_vms(struct kobject *kobj)
+static void remove_recovery_vms(struct gh_panic_notifier_dev *gpnd, unsigned int count)
 {
-	struct recovery_vm *vm;
-	int i, ret;
+	while (count)
+		sysfs_remove_file(&gpnd->dev->kobj,
+				  &gpnd->recovery_vms[--count].recovery_attr.attr);
+}
 
-	for (i = 0; i < GH_RECOVERY_VM_MAX; i++) {
-		vm = &recovery_vms[i];
-		vm->recovery = false;
+static int init_recovery_vms(struct gh_panic_notifier_dev *gpnd)
+{
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(gpnd->recovery_vms); i++) {
+		struct recovery_vm *vm = &gpnd->recovery_vms[i];
+
+		sysfs_attr_init(&vm->recovery_attr.attr);
 		vm->recovery_attr.show = recovery_show;
 		vm->recovery_attr.store = recovery_store;
 		vm->recovery_attr.attr.name = recovery_name_to_vm_name[i].str;
 		vm->recovery_attr.attr.mode = 0600;
-		ret = sysfs_create_file(kobj, &vm->recovery_attr.attr);
+		ret = sysfs_create_file(&gpnd->dev->kobj, &vm->recovery_attr.attr);
 		if (ret) {
 			pr_err("Create recovery sysfs entry for vm:%d  failed: %d\n",
 				recovery_name_to_vm_name[i].val, ret);
+			remove_recovery_vms(gpnd, i);
 			return ret;
 		}
 	}
@@ -599,23 +585,17 @@ static int gh_panic_notifier_probe(struct platform_device *pdev)
 			return ret;
 		}
 
-		recovery_vms = kcalloc(GH_RECOVERY_VM_MAX, sizeof(struct recovery_vm), GFP_KERNEL);
-		if (!recovery_vms) {
-			ret = -ENOMEM;
-			gh_dbl_tx_unregister(gpnd->tx_dbl);
-			return ret;
-		}
-
-		ret = init_recovery_vms(&pdev->dev.kobj);
-		if (ret) {
-			gh_dbl_tx_unregister(gpnd->tx_dbl);
-			kfree(recovery_vms);
-			return ret;
-		}
+		ret = init_recovery_vms(gpnd);
+		if (ret)
+			goto err_tx_dbl;
 
 		gpnd->vm_nb.notifier_call = gh_panic_notifier_vm_cb;
 		gpnd->vm_nb.priority = INT_MAX;
-		gh_register_vm_notifier(&gpnd->vm_nb);
+		ret = gh_register_vm_notifier(&gpnd->vm_nb);
+		if (ret) {
+			remove_recovery_vms(gpnd, ARRAY_SIZE(gpnd->recovery_vms));
+			goto err_tx_dbl;
+		}
 	} else {
 		ret = gh_panic_notifier_svm_mem_map(gpnd);
 		if (ret)
@@ -638,6 +618,10 @@ static int gh_panic_notifier_probe(struct platform_device *pdev)
 	}
 
 	return 0;
+
+err_tx_dbl:
+	gh_dbl_tx_unregister(gpnd->tx_dbl);
+	return ret;
 }
 
 static int gh_panic_notifier_remove(struct platform_device *pdev)
@@ -646,9 +630,9 @@ static int gh_panic_notifier_remove(struct platform_device *pdev)
 
 	gpnd = platform_get_drvdata(pdev);
 	if (gpnd->primary_vm) {
-		gh_dbl_tx_unregister(gpnd->tx_dbl);
 		gh_unregister_vm_notifier(&gpnd->vm_nb);
-		kfree(recovery_vms);
+		remove_recovery_vms(gpnd, ARRAY_SIZE(gpnd->recovery_vms));
+		gh_dbl_tx_unregister(gpnd->tx_dbl);
 	} else {
 		gh_dbl_rx_unregister(gpnd->rx_dbl);
 		wakeup_source_unregister(gpnd->ws);
