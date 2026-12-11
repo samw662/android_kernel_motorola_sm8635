@@ -104,10 +104,40 @@ check-moto-sched: check-inputs
 	@grep -qx 'CONFIG_SCHED_MOTO_UNFAIR=y' "$(KERNEL_OUT)/.config" && \
 	  grep -Eq '^CONFIG_SCHED_WALT=(y|m)$$' "$(KERNEL_OUT)/.config" || \
 	  { printf '%s\n' 'Moto Scheduler requires CONFIG_SCHED_MOTO_UNFAIR=y and CONFIG_SCHED_WALT=y or m' >&2; exit 1; }
-	@for sym in set_moto_sched_ops set_moto_sched_enabled get_moto_sched_enabled walt_moto_uclamp_ready; do \
-	  awk -v sym="$$sym" '$$2 == sym { found = 1 } END { exit !found }' "$(KERNEL_OUT)/Module.symvers" || \
-	    { printf 'Missing WALT export %s in kernel Module.symvers\n' "$$sym" >&2; exit 1; }; \
-	done
+	@set -eu; \
+	fragment="$(KERNEL_SRC)/arch/arm64/configs/vendor/ctwo.config"; \
+	for setting in CONFIG_MOTO_MUTEX_INHERIT=y CONFIG_PROVE_LOCKING=y CONFIG_DEBUG_ATOMIC_SLEEP=y \
+	    CONFIG_DEBUG_LIST=y '# CONFIG_MOTO_RWSEM_INHERIT is not set' '# CONFIG_MOTO_ENABLE_MDPF is not set'; do \
+	  if grep -Fqx -- "$$setting" "$$fragment" && ! grep -Fqx -- "$$setting" "$(KERNEL_OUT)/.config"; then \
+	    printf 'Resolved CTWO config does not match requested setting: %s\n' "$$setting" >&2; \
+	    exit 1; \
+	  fi; \
+	done; \
+	walt_provider=vmlinux; \
+	if grep -qx 'CONFIG_SCHED_WALT=m' "$(KERNEL_OUT)/.config"; then \
+	  walt_provider=kernel/sched/walt/sched-walt; \
+	fi; \
+	check_export() { \
+	  awk -v sym="$$1" -v provider="$$2" \
+	    '$$2 == sym && $$3 == provider && $$4 == "EXPORT_SYMBOL_GPL" { found = 1 } END { exit !found }' \
+	    "$(KERNEL_OUT)/Module.symvers" || { \
+	      printf 'Missing GPL export %s from %s in kernel Module.symvers\n' "$$1" "$$2" >&2; \
+	      exit 1; \
+	    }; \
+	}; \
+	for sym in set_moto_sched_ops set_moto_sched_enabled get_moto_sched_enabled walt_moto_uclamp_ready; do \
+	  check_export "$$sym" "$$walt_provider"; \
+	done; \
+	if grep -Eq '^CONFIG_MOTO_MUTEX_INHERIT=(y|m)$$' "$(KERNEL_OUT)/.config"; then \
+	  check_export walt_refresh_inherited_mvp "$$walt_provider"; \
+	  for sym in __tracepoint_android_vh_mutex_lifecycle __tracepoint_android_vh_mutex_lifecycle_kick; do \
+	    check_export "$$sym" vmlinux; \
+	    grep -Eq "^[[:space:]]+$$sym$$" "$(KERNEL_SRC)/android/abi_gki_aarch64_moto" || { \
+	      printf 'Missing mutex lifecycle hook %s in Motorola KMI list\n' "$$sym" >&2; \
+	      exit 1; \
+	    }; \
+	  done; \
+	fi
 
 b2-moto-sched: check-moto-sched
 	+$(MAKE) -C $(KERNEL_SRC) $(KBUILD_ARGS) M=drivers/moto_sched modules
