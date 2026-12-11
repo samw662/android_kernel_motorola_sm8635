@@ -8,6 +8,7 @@
 #include <linux/random.h>
 #include <linux/sbitmap.h>
 #include <linux/seq_file.h>
+#include <linux/string.h>
 
 static int init_alloc_hint(struct sbitmap *sb, gfp_t flags)
 {
@@ -57,11 +58,21 @@ static inline void update_alloc_hint_after_get(struct sbitmap *sb,
 	}
 }
 
+/*
+ * Store the allocated word count between word and cleared in the first
+ * bitmap word. The trailing lock array stays at that count even when
+ * sbitmap_resize() changes the number of active words. Use a shared lock
+ * on layouts without enough padding.
+ */
+#define SBITMAP_ALLOC_WORDS_OFFSET offsetofend(struct sbitmap_word, word)
+#define SBITMAP_HAS_ALLOC_WORDS (SBITMAP_ALLOC_WORDS_OFFSET + sizeof(unsigned int) <= \
+				 offsetof(struct sbitmap_word, cleared))
+static DEFINE_SPINLOCK(sbitmap_no_padding_lock);
+
 /**
- * sbitmap_spinlock() - Get the spinlock corresponding to sbitmap_work.
- * @map: The memory address of the index sbitmap_work area.
- * @map_nr: Number of words (cachelines) being used for the bitmap.
- * @index: The index of the spinlock.
+ * sbitmap_spinlock() - Get the spinlock corresponding to a bitmap word.
+ * @map: Base address of the bitmap allocation.
+ * @index: Index of the bitmap word.
  *
  * this lock: serializes simultaneous updates of ->word and ->cleared.
  * sbitmap_spinlock is for checking on ->cleared and updating on both
@@ -100,11 +111,17 @@ static inline void update_alloc_hint_after_get(struct sbitmap *sb,
  *
  * Return: Returns the spinlock corresponding to index.
  */
-static spinlock_t *sbitmap_spinlock(struct sbitmap_word *map,
-		unsigned int map_nr, unsigned int index)
+static spinlock_t *sbitmap_spinlock(struct sbitmap_word *map, unsigned int index)
 {
-	spinlock_t *base_lock = (spinlock_t *)(&map[map_nr - index]);
+	unsigned int alloc_words;
+	/* Start of the trailing per-word lock array. */
+	spinlock_t *base_lock;
 
+	if (!SBITMAP_HAS_ALLOC_WORDS)
+		return &sbitmap_no_padding_lock;
+
+	memcpy(&alloc_words, (const char *)map + SBITMAP_ALLOC_WORDS_OFFSET, sizeof(alloc_words));
+	base_lock = (spinlock_t *)&map[alloc_words];
 	BUG_ON(((unsigned long)base_lock % __alignof__(spinlock_t)));
 	return &base_lock[index];
 }
@@ -114,14 +131,15 @@ static spinlock_t *sbitmap_spinlock(struct sbitmap_word *map,
  */
 static inline bool sbitmap_deferred_clear(struct sbitmap_word *map,
 		unsigned int depth, unsigned int alloc_hint, bool wrap,
-		unsigned int map_nr, unsigned int index)
+		unsigned int index)
 {
+	struct sbitmap_word *word = &map[index];
 	unsigned long mask, word_mask;
-	spinlock_t *swap_lock = sbitmap_spinlock(map, map_nr, index);
+	spinlock_t *swap_lock = sbitmap_spinlock(map, index);
 
 	guard(spinlock_irqsave)(swap_lock);
 
-	if (!map->cleared) {
+	if (!word->cleared) {
 		if (depth == 0)
 			return false;
 
@@ -136,19 +154,19 @@ static inline bool sbitmap_deferred_clear(struct sbitmap_word *map,
 		if (!wrap && alloc_hint)
 			word_mask &= ~((1UL << alloc_hint) - 1);
 
-		return (READ_ONCE(map->word) & word_mask) != word_mask;
+		return (READ_ONCE(word->word) & word_mask) != word_mask;
 	}
 
 	/*
 	 * First get a stable cleared mask, setting the old mask to 0.
 	 */
-	mask = xchg(&map->cleared, 0);
+	mask = xchg(&word->cleared, 0);
 
 	/*
 	 * Now clear the masked bits in our free word
 	 */
-	atomic_long_andnot(mask, (atomic_long_t *)&map->word);
-	BUILD_BUG_ON(sizeof(atomic_long_t) != sizeof(map->word));
+	atomic_long_andnot(mask, (atomic_long_t *)&word->word);
+	BUILD_BUG_ON(sizeof(atomic_long_t) != sizeof(word->word));
 	return true;
 }
 
@@ -157,7 +175,7 @@ int sbitmap_init_node(struct sbitmap *sb, unsigned int depth, int shift,
 		      bool alloc_hint)
 {
 	unsigned int bits_per_word;
-	int i;
+	unsigned int i;
 
 	if (shift < 0)
 		shift = sbitmap_calculate_shift(depth);
@@ -208,10 +226,14 @@ int sbitmap_init_node(struct sbitmap *sb, unsigned int depth, int shift,
 		return -ENOMEM;
 	}
 
-	for (i = 0; i < sb->map_nr; i++) {
-		spinlock_t *swap_lock = sbitmap_spinlock(&sb->map[i], sb->map_nr, i);
+	if (SBITMAP_HAS_ALLOC_WORDS) {
+		memcpy((char *)sb->map + SBITMAP_ALLOC_WORDS_OFFSET, &sb->map_nr,
+		       sizeof(sb->map_nr));
+		for (i = 0; i < sb->map_nr; i++) {
+			spinlock_t *swap_lock = sbitmap_spinlock(sb->map, i);
 
-		spin_lock_init(swap_lock);
+			spin_lock_init(swap_lock);
+		}
 	}
 
 	return 0;
@@ -224,7 +246,7 @@ void sbitmap_resize(struct sbitmap *sb, unsigned int depth)
 	unsigned int i;
 
 	for (i = 0; i < sb->map_nr; i++)
-		sbitmap_deferred_clear(&sb->map[i], 0, 0, 0, sb->map_nr, i);
+		sbitmap_deferred_clear(sb->map, 0, 0, false, i);
 
 	sb->depth = depth;
 	sb->map_nr = DIV_ROUND_UP(sb->depth, bits_per_word);
@@ -269,17 +291,16 @@ static int sbitmap_find_bit_in_word(struct sbitmap_word *map,
 				    unsigned int depth,
 				    unsigned int alloc_hint,
 				    bool wrap,
-				    unsigned int map_nr,
 				    unsigned int index)
 {
+	struct sbitmap_word *word = &map[index];
 	int nr;
 
 	do {
-		nr = __sbitmap_get_word(&map->word, depth,
-					alloc_hint, wrap);
+		nr = __sbitmap_get_word(&word->word, depth, alloc_hint, wrap);
 		if (nr != -1)
 			break;
-		if (!sbitmap_deferred_clear(map, depth, alloc_hint, wrap, map_nr, index))
+		if (!sbitmap_deferred_clear(map, depth, alloc_hint, wrap, index))
 			break;
 	} while (1);
 
@@ -304,10 +325,9 @@ static int __sbitmap_get(struct sbitmap *sb, unsigned int alloc_hint)
 		alloc_hint = 0;
 
 	for (i = 0; i < sb->map_nr; i++) {
-		nr = sbitmap_find_bit_in_word(&sb->map[index],
+		nr = sbitmap_find_bit_in_word(sb->map,
 					      __map_depth(sb, index),
-					      alloc_hint, !sb->round_robin,
-					      sb->map_nr, index);
+					      alloc_hint, !sb->round_robin, index);
 		if (nr != -1) {
 			nr += index << sb->shift;
 			break;
@@ -350,12 +370,11 @@ static int __sbitmap_get_shallow(struct sbitmap *sb,
 	alloc_hint = SB_NR_TO_BIT(sb, alloc_hint);
 
 	for (i = 0; i < sb->map_nr; i++) {
-		nr = sbitmap_find_bit_in_word(&sb->map[index],
+		nr = sbitmap_find_bit_in_word(sb->map,
 					      min_t(unsigned int,
 						    __map_depth(sb, index),
 						    shallow_depth),
-					      alloc_hint, true,
-					      sb->map_nr, index);
+					      alloc_hint, true, index);
 
 		if (nr != -1) {
 			nr += index << sb->shift;
@@ -607,7 +626,7 @@ unsigned long __sbitmap_queue_get_batch(struct sbitmap_queue *sbq, int nr_tags,
 		unsigned int map_depth = __map_depth(sb, index);
 		unsigned long val;
 
-		sbitmap_deferred_clear(map, 0, 0, 0, sb->map_nr, index);
+		sbitmap_deferred_clear(sb->map, 0, 0, false, index);
 		val = READ_ONCE(map->word);
 		if (val == (1UL << (map_depth - 1)) - 1)
 			goto next;
