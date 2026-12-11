@@ -65,6 +65,16 @@ void unregister_rwsem_vendor_hooks(void);
 #ifdef CONFIG_MOTO_MUTEX_INHERIT
 int register_mutex_vendor_hooks(void);
 void unregister_mutex_vendor_hooks(void);
+int moto_mutex_mvp_prio(struct task_struct *task);
+void moto_mutex_mask_begin(void);
+void moto_mutex_mask_finish(int old_mask, int mask);
+void moto_mutex_set_scene(int scene);
+void moto_mutex_set_boost_pid(int pid);
+#else
+static inline int moto_mutex_mvp_prio(struct task_struct *task)
+{
+	return 0;
+}
 #endif
 
 #endif /* _MOTO_LOCKING_MAIN_H_ */

@@ -7,6 +7,7 @@
 #ifndef _LINUX_SCHED_WALT_H
 #define _LINUX_SCHED_WALT_H
 
+#include <linux/bits.h>
 #include <linux/types.h>
 #include <linux/spinlock_types.h>
 #include <linux/cpumask.h>
@@ -139,6 +140,9 @@ struct walt_task_struct {
 	bool				iowaited;
 	int				prev_on_rq;
 	int				prev_on_rq_cpu;
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+	unsigned int			mvp_worker_mask;
+#endif
 	struct list_head		mvp_list;
 	u64				sum_exec_snapshot_for_slice;
 	u64				sum_exec_snapshot_for_total;
@@ -146,6 +150,9 @@ struct walt_task_struct {
 	int				mvp_prio;
 	int				cidx;
 	int				load_boost;
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+	int				mvp_worker_prio;
+#endif
 	int64_t				boosted_task_load;
 	int				prev_cpu;
 	int				new_cpu;
@@ -164,6 +171,9 @@ struct walt_task_struct {
  */
 enum walt_flags {
 	WALT_INIT,
+	WALT_MVP_RUNTIME_STARTED,
+	WALT_MVP_YIELDED,
+	WALT_MVP_BUDGET_EXHAUSTED,
 	MAX_WALT_FLAGS
 };
 
@@ -204,7 +214,7 @@ struct binder_transaction;
 struct uclamp_se;
 enum uclamp_id;
 
-/* Scheduling callbacks run in atomic context. The last two may sleep. */
+/* Mask validation and transition callbacks may sleep. */
 struct msched_ops {
 	int (*task_get_mvp_prio)(struct task_struct *p, bool with_inherit);
 	unsigned int (*task_get_mvp_limit)(struct task_struct *p, int mvp_prio);
@@ -220,6 +230,12 @@ struct msched_ops {
 	void (*sched_fork_init)(struct task_struct *p);
 	int (*validate_mask)(int mask);
 	void (*mask_changed)(int old_mask, int new_mask);
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+	int (*task_get_mvp_prio_with_worker)(struct task_struct *p, int *worker_prio,
+					     bool reuse_worker_prio, bool with_mutex, bool quiet);
+	void (*mutex_mask_begin)(void);
+	void (*mutex_mask_finish)(int old_mask, int mask);
+#endif
 };
 
 void sched_moto_reinc_uclamp(struct rq *rq, struct task_struct *p);
@@ -233,6 +249,11 @@ int set_moto_sched_ops(const struct msched_ops *ops);
 int set_moto_sched_enabled(int mask);
 int get_moto_sched_enabled(void);
 bool walt_moto_uclamp_ready(void);
+#define MOTO_SCHED_LOCK_MASK	BIT(2)
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+void walt_refresh_inherited_mvp(struct rq *rq, struct task_struct *p,
+				u8 *applied_rank, u8 new_rank);
+#endif
 #endif
 
 struct notifier_block;

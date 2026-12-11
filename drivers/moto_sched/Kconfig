@@ -27,7 +27,7 @@ config MOTO_RWSEM_INHERIT
 
 config MOTO_MUTEX_INHERIT
     tristate "mutex inherit"
-    depends on SCHED_MOTO_UNFAIR
+    depends on SCHED_MOTO_UNFAIR && !PREEMPT_RT && !CFS_BANDWIDTH
     default n
     help
       boost mutex owner for the blocked ux thread.

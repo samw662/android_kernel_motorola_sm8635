@@ -47,7 +47,11 @@ do {										\
 
 #define UX_ENABLE_BASE				(1 << 0)
 #define UX_ENABLE_INTERACTION		(1 << 1)
+#if IS_ENABLED(CONFIG_SCHED_MOTO_UNFAIR)
+#define UX_ENABLE_LOCK				MOTO_SCHED_LOCK_MASK
+#else
 #define UX_ENABLE_LOCK				(1 << 2)
+#endif
 #define UX_ENABLE_BINDER			(1 << 3)
 #define UX_ENABLE_AUDIO				(1 << 4)
 #define UX_ENABLE_CAMERA			(1 << 5)
@@ -133,6 +137,10 @@ struct moto_task_struct {
 	u64				boost_kernel_start;
 	int				boost_kernel_lock_depth;
 	char				cgr_type;
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+	u8				mutex_mvp_pending;
+	u8				mutex_mvp_prio;
+#endif
 
 	u32				binder_clamp;
 	u32				pi_clamp;
@@ -161,6 +169,11 @@ extern void task_ux_type_set(int pid, int ux_type);
 extern void task_ux_type_clear(int pid, int ux_type);
 extern int task_get_origin_mvp_prio(struct task_struct *p, bool with_inherit);
 extern int task_get_mvp_prio(struct task_struct *p, bool with_inherit);
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+int task_get_mvp_prio_with_worker(struct task_struct *p, int *worker_prio,
+				  bool reuse_worker_prio, bool with_mutex, bool quiet);
+int moto_mutex_donor_prio(struct task_struct *p, bool *propagate);
+#endif
 extern unsigned int task_get_mvp_limit(struct task_struct *p, int mvp_prio);
 extern void binder_inherit_ux_type(struct binder_transaction *t, struct task_struct *task);
 extern void binder_clear_inherited_ux_type(struct binder_transaction *t, struct task_struct *task);
@@ -170,8 +183,9 @@ void msched_uclamp_eff_get(struct task_struct *p, enum uclamp_id id,
 		struct uclamp_se *limit, struct uclamp_se *effective, int *ret);
 void msched_rtmutex_prepare_setprio(struct task_struct *p, struct task_struct *donor);
 void msched_sched_fork_init(struct task_struct *p);
-extern bool lock_inherit_ux_type(struct task_struct *owner, struct task_struct *waiter, char* lock_name);
-extern bool lock_clear_inherited_ux_type(struct task_struct *waiter, char* lock_name);
+bool lock_inherit_ux_type(struct task_struct *owner, struct task_struct *waiter,
+			  char *lock_name);
+bool lock_clear_inherited_ux_type(struct task_struct *owner, char *lock_name);
 extern void lock_protect_update_starttime(struct task_struct *tsk, unsigned long settime_jiffies, char* lock_name, void* pointer);
 extern int register_vendor_comm_hooks(void);
 
@@ -184,7 +198,7 @@ static inline bool is_enabled(int type) {
 }
 
 static inline bool is_scene(int scene) {
-	return (moto_sched_scene & scene) != 0;
+	return (READ_ONCE(moto_sched_scene) & scene) != 0;
 }
 
 static inline bool is_heavy_scene(void) {

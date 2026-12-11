@@ -116,22 +116,43 @@ out:
 }
 EXPORT_SYMBOL_GPL(set_moto_sched_ops);
 
+struct walt_moto_transition {
+	int mask;
+	bool lock_only_disable;
+};
+
 static int walt_moto_switch(void *data)
 {
+	const struct walt_moto_transition *transition = data;
 	int cpu;
+
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+	if (transition->lock_only_disable) {
+		if (!walt_cfs_remove_mutex_only_mvp())
+			return -EBUSY;
+		goto publish;
+	}
+#endif
 
 	/* Cached priorities belong to the policy that inserted them. */
 	for_each_possible_cpu(cpu) {
 		if (per_cpu(walt_rq, cpu).num_mvp_tasks)
 			return -EBUSY;
 	}
-	WRITE_ONCE(walt_moto_mask, *(int *)data);
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+publish:
+#endif
+	WRITE_ONCE(walt_moto_mask, transition->mask);
 	return 0;
 }
 
 int set_moto_sched_enabled(int mask)
 {
+	struct walt_moto_transition transition = { .mask = mask };
 	const struct msched_ops *ops;
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+	bool mutex_transition;
+#endif
 	int old_mask;
 	int ret = 0;
 
@@ -150,12 +171,26 @@ int set_moto_sched_enabled(int mask)
 			if (ret)
 				goto out;
 		}
-		ret = stop_machine(walt_moto_switch, &mask, NULL);
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+		mutex_transition = ((old_mask | mask) & MOTO_SCHED_LOCK_MASK) &&
+				   ops && ops->mutex_mask_begin && ops->mutex_mask_finish;
+		transition.lock_only_disable = mutex_transition &&
+					       ops->task_get_mvp_prio_with_worker &&
+					       (old_mask & MOTO_SCHED_LOCK_MASK) &&
+					       mask == (old_mask & ~MOTO_SCHED_LOCK_MASK);
+		if (mutex_transition)
+			ops->mutex_mask_begin();
+#endif
+		ret = stop_machine(walt_moto_switch, &transition, NULL);
 		if (!ret && ops && ops->mask_changed) {
 			/* Drain callbacks that observed the previous mask. */
 			synchronize_rcu();
 			ops->mask_changed(old_mask, mask);
 		}
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+		if (mutex_transition)
+			ops->mutex_mask_finish(old_mask, ret ? old_mask : mask);
+#endif
 	}
 out:
 	mutex_unlock(&walt_moto_lock);
@@ -2616,6 +2651,13 @@ static void init_new_task_load(struct task_struct *p)
 	wts->sum_exec_snapshot_for_total = 0;
 	wts->total_exec = 0;
 	wts->mvp_prio = WALT_NOT_MVP;
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+	wts->mvp_worker_prio = WALT_NOT_MVP;
+	wts->mvp_worker_mask = 0;
+	walt_flag_set(p, WALT_MVP_RUNTIME_STARTED, 0);
+	walt_flag_set(p, WALT_MVP_YIELDED, 0);
+	walt_flag_set(p, WALT_MVP_BUDGET_EXHAUSTED, 0);
+#endif
 	wts->cidx = 0;
 	wts->mark_start_birth_ts = 0;
 	wts->high_util_history = 0;
@@ -5231,6 +5273,14 @@ static void android_rvh_dequeue_task(void *unused, struct rq *rq,
 		walt_cfs_dequeue_task(rq, p);
 	}
 
+	if (IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT) && (flags & DEQUEUE_SLEEP)) {
+		walt_flag_set(p, WALT_MVP_RUNTIME_STARTED, 0);
+		walt_flag_set(p, WALT_MVP_YIELDED, 0);
+		walt_flag_set(p, WALT_MVP_BUDGET_EXHAUSTED, 0);
+		if (walt_mutex_mvp_active())
+			wts->total_exec = 0;
+	}
+
 	if (!double_dequeue)
 		walt_dec_cumulative_runnable_avg(rq, p);
 
@@ -5449,8 +5499,11 @@ static void walt_do_sched_yield(void *unused, struct rq *rq)
 		return;
 
 	walt_lockdep_assert_rq(rq, NULL);
-	if (!list_empty(&wts->mvp_list) && wts->mvp_list.next)
+	if (!list_empty(&wts->mvp_list) && wts->mvp_list.next) {
+		if (IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT))
+			walt_flag_set(curr, WALT_MVP_YIELDED, 1);
 		walt_cfs_deactivate_mvp_task(rq, curr);
+	}
 
 	if (per_cpu(rt_task_arrival_time, cpu_of(rq)))
 		per_cpu(rt_task_arrival_time, cpu_of(rq)) = 0;

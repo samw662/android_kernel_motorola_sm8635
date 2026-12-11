@@ -209,7 +209,9 @@ void task_ux_type_clear(int pid, int ux_type) {
 	mutex_unlock(&ux_mutex);
 }
 
-int task_get_mvp_prio(struct task_struct *p, bool with_inherit)
+static int moto_task_mvp_prio(struct task_struct *p, bool with_inherit,
+			      int *worker_prio, bool reuse_worker_prio, int mutex_prio,
+			      bool *propagate, bool quiet)
 {
 	int ux_type = task_get_ux_type(p);
 	int prio = UX_PRIO_INVALID;
@@ -217,13 +219,13 @@ int task_get_mvp_prio(struct task_struct *p, bool with_inherit)
 	if (p->prio < 100)
 		return UX_PRIO_INVALID;
 
-	prio = task_get_irqwth_mvp_prio(p);
-	if (prio != UX_PRIO_INVALID)
-		return prio;
-
-	prio = task_get_kworker_mvp_prio(p);
-	if (prio != UX_PRIO_INVALID)
-		return prio;
+	if (!reuse_worker_prio) {
+		*worker_prio = task_get_irqwth_mvp_prio(p);
+		if (*worker_prio == UX_PRIO_INVALID)
+			*worker_prio = task_get_kworker_mvp_prio(p);
+	}
+	if (*worker_prio != UX_PRIO_INVALID)
+		return *worker_prio;
 
 	// perf daemon
 	if (ux_type & UX_TYPE_PERF_DAEMON)
@@ -246,12 +248,20 @@ int task_get_mvp_prio(struct task_struct *p, bool with_inherit)
 	// system lock & service mgr
 	else if ((ux_type & (UX_TYPE_SYSTEM_LOCK|UX_TYPE_SERVICEMANAGER)) || (p->tgid == global_systemserver_tgid && p->prio == 105) )
 		prio = UX_PRIO_SYSTEM;
-	// inherit lock & binder
-	else if (with_inherit && (ux_type & (UX_TYPE_INHERIT_BINDER|UX_TYPE_INHERIT_LOCK)))
-		prio = UX_PRIO_OTHER;
-	// others high & others low but small tasks.
-	else if (task_in_ux_related_group(p) && (p->prio <= moto_boost_prio || moto_task_util(p) < moto_boost_task_util))
-		prio = UX_PRIO_OTHER;
+	if (prio == UX_PRIO_INVALID) {
+		if (propagate)
+			*propagate = true;
+
+		if (with_inherit && (mutex_prio ||
+				     (ux_type & (UX_TYPE_INHERIT_BINDER | UX_TYPE_INHERIT_LOCK))))
+			prio = max(UX_PRIO_OTHER, mutex_prio);
+		else if (task_in_ux_related_group(p) &&
+			 (p->prio <= moto_boost_prio || moto_task_util(p) < moto_boost_task_util))
+			prio = UX_PRIO_OTHER;
+	}
+
+	if (quiet)
+		return prio;
 
 	cond_trace_printk(unlikely(is_debuggable(DEBUG_BASE)),
 		"pid=%d tgid=%d prio=%d scene=%d ux_type=%d task_util=%lu mvp_prio=%d\n",
@@ -262,7 +272,39 @@ int task_get_mvp_prio(struct task_struct *p, bool with_inherit)
 	}
 	return prio;
 }
+
+int task_get_mvp_prio(struct task_struct *p, bool with_inherit)
+{
+	int worker_prio;
+
+	return moto_task_mvp_prio(p, with_inherit, &worker_prio, false,
+				  moto_mutex_mvp_prio(p), NULL, false);
+}
 EXPORT_SYMBOL(task_get_mvp_prio);
+
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+int task_get_mvp_prio_with_worker(struct task_struct *p, int *worker_prio,
+				  bool reuse_worker_prio, bool with_mutex, bool quiet)
+{
+	return moto_task_mvp_prio(p, true, worker_prio, reuse_worker_prio,
+				  with_mutex ? moto_mutex_mvp_prio(p) : 0, NULL, quiet);
+}
+
+int moto_mutex_donor_prio(struct task_struct *p, bool *propagate)
+{
+	int worker_prio, native;
+
+	*propagate = false;
+	if (task_has_rt_policy(p))
+		return UX_PRIO_HIGHEST;
+	if (p->prio < MAX_RT_PRIO)
+		return UX_PRIO_OTHER;
+
+	/* Sample native reasons in the waiter context, without its mutex rank. */
+	native = moto_task_mvp_prio(p, true, &worker_prio, false, 0, propagate, false);
+	return native >= UX_PRIO_OTHER ? native : 0;
+}
+#endif
 
 #define TOPAPP_MVP_LIMIT		120000000U	// 120ms
 #define TOPAPP_MVP_LIMIT_BOOST	3000000000U	// 3000ms
@@ -365,7 +407,9 @@ void binder_ux_type_set(struct task_struct *task) {
 }
 EXPORT_SYMBOL(binder_ux_type_set);
 
-bool lock_inherit_ux_type(struct task_struct *owner, struct task_struct *waiter, char* lock_name) {
+bool lock_inherit_ux_type(struct task_struct *owner, struct task_struct *waiter,
+			  char *lock_name)
+{
 	struct moto_task_struct *owner_wts;
 	struct moto_task_struct *waiter_wts;
 	struct rq *rq = NULL;
@@ -400,7 +444,8 @@ bool lock_inherit_ux_type(struct task_struct *owner, struct task_struct *waiter,
 	return true;
 }
 
-bool lock_clear_inherited_ux_type(struct task_struct *owner, char* lock_name) {
+bool lock_clear_inherited_ux_type(struct task_struct *owner, char *lock_name)
+{
 	struct moto_task_struct *owner_wts;
 	struct rq *rq = NULL;
 	struct rq_flags flags;
@@ -408,9 +453,8 @@ bool lock_clear_inherited_ux_type(struct task_struct *owner, char* lock_name) {
 	if (!owner) {
 		return false;
 	}
-	if (!task_has_ux_type(owner, UX_TYPE_INHERIT_LOCK)) {
+	if (!task_has_ux_type(owner, UX_TYPE_INHERIT_LOCK))
 		return false;
-	}
 
 	rq = task_rq_lock(owner, &flags);
 

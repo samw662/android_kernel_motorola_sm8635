@@ -1034,6 +1034,15 @@ static inline bool walt_moto_active(void)
 #endif
 }
 
+static inline bool walt_mutex_mvp_active(void)
+{
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+	return get_moto_sched_enabled() & MOTO_SCHED_LOCK_MASK;
+#else
+	return false;
+#endif
+}
+
 #define is_mvp(wts) (wts->mvp_prio != WALT_NOT_MVP)
 void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p);
 void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p);
@@ -1197,8 +1206,10 @@ extern struct rq *__migrate_task(struct rq *rq, struct rq_flags *rf,
 				 struct task_struct *p, int dest_cpu);
 
 DECLARE_PER_CPU(u64, rt_task_arrival_time);
-extern int walt_get_mvp_task_prio(struct task_struct *p);
 extern void walt_cfs_deactivate_mvp_task(struct rq *rq, struct task_struct *p);
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+bool walt_cfs_remove_mutex_only_mvp(void);
+#endif
 
 enum WALT_DEBUG_FEAT {
 	WALT_BUG_UPSTREAM,

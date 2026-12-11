@@ -1210,13 +1210,40 @@ static void binder_restore_priority_hook(void *data,
 #define MOTO_TASK_BOOST_MVP	70
 #define MOTO_LL_PIPE_MVP		103
 
-static int walt_mvp_prio(struct task_struct *p, bool moto)
+enum walt_mvp_lookup {
+	WALT_MVP_ENQUEUE,
+	WALT_MVP_REFRESH,
+	WALT_MVP_INSPECT,
+	WALT_MVP_INSPECT_INDEPENDENT,
+};
+
+static int walt_mvp_prio(struct task_struct *p, bool moto, enum walt_mvp_lookup lookup)
 {
+	struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
+	bool inspect = lookup == WALT_MVP_INSPECT || lookup == WALT_MVP_INSPECT_INDEPENDENT;
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+	unsigned int mask = get_moto_sched_enabled();
+	int worker_prio = WALT_NOT_MVP;
+	bool reuse_worker_prio = lookup != WALT_MVP_ENQUEUE;
+
+	/*
+	 * Worker classification depends on the enqueue context. During a
+	 * mutex refresh, retain that result while its policy is still active.
+	 */
+	if (!reuse_worker_prio) {
+		wts->mvp_worker_prio = WALT_NOT_MVP;
+		wts->mvp_worker_mask = mask;
+	} else if (wts->mvp_worker_mask == mask) {
+		worker_prio = wts->mvp_worker_prio;
+	}
+#endif
+
 	if (walt_procfs_low_latency_task(p) ||
 			walt_pipeline_low_latency_task(p))
 		return moto ? MOTO_LL_PIPE_MVP : WALT_LL_PIPE_MVP;
 
-	if (per_task_boost(p) == TASK_BOOST_STRICT_MAX)
+	/* Inspect cached boosts without expiring them during a mask preflight. */
+	if ((inspect ? READ_ONCE(wts->boost) : per_task_boost(p)) == TASK_BOOST_STRICT_MAX)
 		return moto ? MOTO_TASK_BOOST_MVP : WALT_TASK_BOOST_MVP;
 
 	if (walt_binder_low_latency_task(p))
@@ -1225,13 +1252,22 @@ static int walt_mvp_prio(struct task_struct *p, bool moto)
 #if IS_ENABLED(CONFIG_SCHED_MOTO_UNFAIR)
 	if (moto) {
 		const struct msched_ops *ops = rcu_dereference_sched(walt_moto_ops);
+		int prio = WALT_NOT_MVP;
 
-		if (ops && ops->task_get_mvp_prio) {
-			int prio = ops->task_get_mvp_prio(p, true);
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+		if (ops && ops->task_get_mvp_prio_with_worker)
+			prio = ops->task_get_mvp_prio_with_worker(p,
+					reuse_worker_prio ? &worker_prio : &wts->mvp_worker_prio,
+					reuse_worker_prio, lookup != WALT_MVP_INSPECT_INDEPENDENT,
+					inspect);
+		else if (!reuse_worker_prio && ops && ops->task_get_mvp_prio)
+#else
+		if (ops && ops->task_get_mvp_prio)
+#endif
+			prio = ops->task_get_mvp_prio(p, true);
 
-			if (prio > WALT_NOT_MVP)
-				return prio;
-		}
+		if (prio > WALT_NOT_MVP)
+			return prio;
 	}
 #endif
 	if (task_rtg_high_prio(p))
@@ -1240,16 +1276,16 @@ static int walt_mvp_prio(struct task_struct *p, bool moto)
 	return WALT_NOT_MVP;
 }
 
-int walt_get_mvp_task_prio(struct task_struct *p)
+static int walt_get_mvp_task_prio(struct task_struct *p, enum walt_mvp_lookup lookup)
 {
 	int prio;
 
 #if IS_ENABLED(CONFIG_SCHED_MOTO_UNFAIR)
 	rcu_read_lock_sched();
-	prio = walt_mvp_prio(p, walt_moto_active());
+	prio = walt_mvp_prio(p, walt_moto_active(), lookup);
 	rcu_read_unlock_sched();
 #else
-	prio = walt_mvp_prio(p, false);
+	prio = walt_mvp_prio(p, false, lookup);
 #endif
 	return prio;
 }
@@ -1332,6 +1368,146 @@ void walt_cfs_deactivate_mvp_task(struct rq *rq, struct task_struct *p)
 	wrq->num_mvp_tasks--;
 }
 
+static void walt_mvp_update_total_exec(struct task_struct *p)
+{
+	struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
+	u64 runtime = p->se.sum_exec_runtime;
+
+	wts->total_exec = runtime > wts->sum_exec_snapshot_for_total ?
+			  runtime - wts->sum_exec_snapshot_for_total : 0;
+}
+
+static void walt_mvp_start_runtime(struct task_struct *p)
+{
+	struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
+
+	wts->sum_exec_snapshot_for_total = p->se.sum_exec_runtime;
+	wts->sum_exec_snapshot_for_slice = p->se.sum_exec_runtime;
+	if (IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT))
+		walt_flag_set(p, WALT_MVP_RUNTIME_STARTED, 1);
+}
+
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+/*
+ * stop_machine() has frozen the online runqueues. Validate every entry
+ * before touching any list so -EBUSY leaves both the queues and graph intact.
+ */
+bool walt_cfs_remove_mutex_only_mvp(void)
+{
+	struct walt_task_struct *wts, *next;
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
+
+		if (!wrq->num_mvp_tasks)
+			continue;
+		if (!cpu_online(cpu))
+			return false;
+		list_for_each_entry(wts, &wrq->mvp_tasks, mvp_list) {
+			struct task_struct *task = wts_to_ts(wts);
+
+			if (walt_get_mvp_task_prio(task, WALT_MVP_INSPECT_INDEPENDENT) !=
+			    WALT_NOT_MVP ||
+			    walt_get_mvp_task_prio(task, WALT_MVP_INSPECT) == WALT_NOT_MVP)
+				return false;
+		}
+	}
+
+	for_each_online_cpu(cpu) {
+		struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
+
+		list_for_each_entry_safe(wts, next, &wrq->mvp_tasks, mvp_list)
+			walt_cfs_deactivate_mvp_task(cpu_rq(cpu), wts_to_ts(wts));
+	}
+	return true;
+}
+
+/* The caller holds the task rq lock and supplies the published mutex rank. */
+void walt_refresh_inherited_mvp(struct rq *rq, struct task_struct *p,
+				u8 *applied_rank, u8 new_rank)
+{
+	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
+	struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
+	struct list_head *old_head, *head = &wrq->mvp_tasks;
+	bool active = walt_mutex_mvp_active();
+	bool linked, running, started, refresh;
+	int old_prio = WALT_NOT_MVP, prio;
+
+	lockdep_assert_rq_held(rq);
+	refresh = !walt_disabled && task_on_rq_queued(p) &&
+		  walt_fair_task(p) && walt_flag_test(p, WALT_INIT);
+	linked = refresh && !list_empty(&wts->mvp_list);
+	if (refresh && !linked) {
+		refresh = active && new_rank > READ_ONCE(*applied_rank) &&
+			  !walt_flag_test(p, WALT_MVP_YIELDED) &&
+			  !walt_flag_test(p, WALT_MVP_BUDGET_EXHAUSTED);
+		if (refresh)
+			old_prio = walt_get_mvp_task_prio(p, WALT_MVP_REFRESH);
+	}
+
+	WRITE_ONCE(*applied_rank, new_rank);
+	if (!refresh)
+		return;
+
+	prio = walt_get_mvp_task_prio(p, WALT_MVP_REFRESH);
+	/* A mutex rank change alone cannot reopen MVP admission. */
+	if ((!linked && prio <= old_prio) || (linked && prio == wts->mvp_prio))
+		return;
+
+#ifdef CONFIG_CFS_BANDWIDTH
+	if (task_cfs_rq(p)->throttle_count)
+		prio = WALT_NOT_MVP;
+#endif
+	running = task_current(rq, p);
+	if (running) {
+		if (!(rq->clock_update_flags & RQCF_UPDATED))
+			update_rq_clock(rq);
+		p->sched_class->update_curr(rq);
+	}
+
+	started = walt_flag_test(p, WALT_MVP_RUNTIME_STARTED);
+	if (active && started)
+		walt_mvp_update_total_exec(p);
+	if (prio != WALT_NOT_MVP && wts->total_exec > walt_mvp_limit(p, prio)) {
+		walt_flag_set(p, WALT_MVP_BUDGET_EXHAUSTED, 1);
+		prio = WALT_NOT_MVP;
+	}
+	if (prio == wts->mvp_prio)
+		return;
+
+	old_head = head->next;
+	if (linked)
+		walt_cfs_deactivate_mvp_task(rq, p);
+	if (prio != WALT_NOT_MVP) {
+		if (!started)
+			walt_mvp_start_runtime(p);
+		wts->mvp_prio = prio;
+		walt_cfs_insert_mvp_task(wrq, wts, running);
+	}
+
+	if (wrq->skip_mvp || head->next == old_head)
+		return;
+
+	if (running && old_head == &wts->mvp_list) {
+		if (rq->cfs.h_nr_running > 1)
+			resched_curr(rq);
+	} else if (!list_empty(head)) {
+		struct walt_task_struct *next = list_first_entry(head, struct walt_task_struct,
+								 mvp_list);
+		struct task_struct *candidate = wts_to_ts(next);
+
+		if (!task_current(rq, candidate) &&
+		    !sched_class_above(rq->curr->sched_class, candidate->sched_class)) {
+			if (!(rq->clock_update_flags & RQCF_UPDATED))
+				update_rq_clock(rq);
+			check_preempt_curr(rq, candidate, 0);
+		}
+	}
+}
+EXPORT_SYMBOL_GPL(walt_refresh_inherited_mvp);
+#endif
+
 /*
  * MVP task runtime update happens here. Three possibilities:
  *
@@ -1377,10 +1553,7 @@ static void walt_cfs_account_mvp_runtime(struct rq *rq, struct task_struct *curr
 	 * continue accounting even in skip_mvp state if a MVP task is selected
 	 * by scheduler core to run on CPU.
 	 */
-	if (curr->se.sum_exec_runtime > wts->sum_exec_snapshot_for_total)
-		wts->total_exec = curr->se.sum_exec_runtime - wts->sum_exec_snapshot_for_total;
-	else
-		wts->total_exec = 0;
+	walt_mvp_update_total_exec(curr);
 
 	if (curr->se.sum_exec_runtime > wts->sum_exec_snapshot_for_slice)
 		slice = curr->se.sum_exec_runtime - wts->sum_exec_snapshot_for_slice;
@@ -1400,6 +1573,8 @@ static void walt_cfs_account_mvp_runtime(struct rq *rq, struct task_struct *curr
 
 	limit = walt_cfs_mvp_task_limit(curr);
 	if (wts->total_exec > limit) {
+		if (IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT))
+			walt_flag_set(curr, WALT_MVP_BUDGET_EXHAUSTED, 1);
 		walt_cfs_deactivate_mvp_task(rq, curr);
 		trace_walt_cfs_deactivate_mvp_task(curr, wts, limit);
 		return;
@@ -1418,32 +1593,41 @@ void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p)
 {
 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
 	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
-	int mvp_prio = walt_get_mvp_task_prio(p);
+	int mvp_prio = walt_get_mvp_task_prio(p, WALT_MVP_ENQUEUE);
+	bool active = walt_mutex_mvp_active();
+	bool started = active ? walt_flag_test(p, WALT_MVP_RUNTIME_STARTED) :
+				wts->total_exec != 0;
 
-	if (mvp_prio == WALT_NOT_MVP)
+	if (mvp_prio == WALT_NOT_MVP ||
+	    (active && (walt_flag_test(p, WALT_MVP_YIELDED) ||
+			walt_flag_test(p, WALT_MVP_BUDGET_EXHAUSTED))))
 		return;
+
+	if (active && started)
+		walt_mvp_update_total_exec(p);
 
 	/*
-	 * This can happen during migration or enq/deq for prio/class change.
-	 * it was once MVP but got demoted, it will not be MVP until
-	 * it goes to sleep again.
+	 * Preserve consumed runtime across migration and prio/class changes.
 	 */
 	if (wts->total_exec > walt_mvp_limit(p,
-			walt_moto_active() ? mvp_prio : wts->mvp_prio))
+			walt_moto_active() ? mvp_prio : wts->mvp_prio)) {
+		if (active)
+			walt_flag_set(p, WALT_MVP_BUDGET_EXHAUSTED, 1);
 		return;
+	}
 
 	wts->mvp_prio = mvp_prio;
 	walt_cfs_insert_mvp_task(wrq, wts, task_on_cpu(rq, p));
+	if (IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT) && !active)
+		walt_flag_set(p, WALT_MVP_YIELDED, 0);
 
 	/*
 	 * We inserted the task at the appropriate position. Take the
 	 * task runtime snapshot. From now onwards we use this point as a
 	 * baseline to enforce the slice and demotion.
 	 */
-	if (!wts->total_exec) /* queue after sleep */ {
-		wts->sum_exec_snapshot_for_total = p->se.sum_exec_runtime;
-		wts->sum_exec_snapshot_for_slice = p->se.sum_exec_runtime;
-	}
+	if (!started)
+		walt_mvp_start_runtime(p);
 	walt_moto_queue_task(rq, p, 1);
 }
 
@@ -1460,7 +1644,7 @@ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
 	 * be preserved when task is enq/deq while it is on
 	 * runqueue.
 	 */
-	if (READ_ONCE(p->__state) != TASK_RUNNING)
+	if (!walt_mutex_mvp_active() && READ_ONCE(p->__state) != TASK_RUNNING)
 		wts->total_exec = 0;
 	walt_moto_queue_task(rq, p, 0);
 }

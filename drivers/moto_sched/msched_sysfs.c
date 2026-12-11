@@ -22,6 +22,7 @@
 
 #include "msched_sysfs.h"
 #include "msched_common.h"
+#include "locking/locking_main.h"
 
 #if IS_ENABLED(CONFIG_MTK_SCHED_VIP_TASK)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
@@ -90,6 +91,11 @@ static const struct msched_ops sched_ops = {
 	.sched_fork_init = msched_sched_fork_init,
 	.validate_mask = msched_validate_mask,
 	.mask_changed = msched_mask_changed,
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+	.task_get_mvp_prio_with_worker = task_get_mvp_prio_with_worker,
+	.mutex_mask_begin = moto_mutex_mask_begin,
+	.mutex_mask_finish = moto_mutex_mask_finish,
+#endif
 };
 
 int moto_sched_register_ops(void)
@@ -214,7 +220,9 @@ static ssize_t proc_ux_scene_write(struct file *file, const char __user *buf,
 {
 	char buffer[13];
 	int err, val;
+#if !IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
 	static DEFINE_MUTEX(ux_scene_mutex);
+#endif
 
 	memset(buffer, 0, sizeof(buffer));
 
@@ -229,9 +237,13 @@ static ssize_t proc_ux_scene_write(struct file *file, const char __user *buf,
 	if (err)
 		return err;
 
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+	moto_mutex_set_scene(val);
+#else
 	mutex_lock(&ux_scene_mutex);
 	moto_sched_scene = val;
 	mutex_unlock(&ux_scene_mutex);
+#endif
 	return count;
 }
 
@@ -437,7 +449,11 @@ static ssize_t proc_boost_pid_write(struct file *file, const char __user *buf,
 	if (err)
 		return err;
 
+#if IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT)
+	moto_mutex_set_boost_pid(val);
+#else
 	atomic_set(&global_boost_pid, val);
+#endif
 	return count;
 }
 
