@@ -206,16 +206,18 @@ static inline bool __mutex_waiter_is_first(struct mutex *lock, struct mutex_wait
 
 /*
  * Add @waiter to a given location in the lock wait_list and set the
- * FLAG_WAITERS flag if it's the first waiter.
+ * FLAG_WAITERS flag if it's the first waiter. Wound/wait callers supply
+ * the insertion point and must bypass vendor reordering.
  */
 static void
 __mutex_add_waiter(struct mutex *lock, struct mutex_waiter *waiter,
-		   struct list_head *list)
+		   struct list_head *list, bool allow_reorder)
 {
 	bool already_on_list = false;
 	debug_mutex_add_waiter(lock, waiter, current);
 
-	trace_android_vh_alter_mutex_list_add(lock, waiter, list, &already_on_list);
+	if (allow_reorder)
+		trace_android_vh_alter_mutex_list_add(lock, waiter, list, &already_on_list);
 	if (!already_on_list)
 		list_add_tail(&waiter->list, list);
 	if (__mutex_waiter_is_first(lock, waiter))
@@ -657,8 +659,8 @@ __mutex_lock_common(struct mutex *lock, unsigned int state, unsigned int subclas
 	lock_contended(&lock->dep_map, ip);
 
 	if (!use_ww_ctx) {
-		/* add waiting tasks to the end of the waitqueue (FIFO): */
-		__mutex_add_waiter(lock, &waiter, &lock->wait_list);
+		/* Default to FIFO for ordinary mutexes. */
+		__mutex_add_waiter(lock, &waiter, &lock->wait_list, true);
 	} else {
 		/*
 		 * Add in stamp order, waking up waiters that must kill

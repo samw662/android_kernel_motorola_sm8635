@@ -55,7 +55,7 @@ __ww_waiter_add(struct mutex *lock, struct mutex_waiter *waiter, struct mutex_wa
 	struct list_head *p = &lock->wait_list;
 	if (pos)
 		p = &pos->list;
-	__mutex_add_waiter(lock, waiter, p);
+	__mutex_add_waiter(lock, waiter, p, false);
 }
 
 static inline struct task_struct *
