@@ -102,12 +102,40 @@ static inline unsigned long __owner_flags(unsigned long owner)
 	return owner & MUTEX_FLAGS;
 }
 
+static void mutex_lifecycle_notify(struct mutex *lock, enum mutex_lifecycle_event event)
+{
+	lockdep_assert_held(&lock->wait_lock);
+	trace_android_vh_mutex_lifecycle(lock, event, current, __mutex_owner(lock));
+}
+
+static inline void mutex_lifecycle_kick(void)
+{
+	if (IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT))
+		trace_android_vh_mutex_lifecycle_kick(current);
+}
+
+static void mutex_lifecycle_acquire(struct mutex *lock, unsigned long owner)
+{
+	struct mutex_waiter *first;
+
+	if (owner & MUTEX_FLAG_PICKUP) {
+		mutex_lifecycle_notify(lock, MUTEX_LIFECYCLE_PICKUP);
+		return;
+	}
+
+	first = list_first_entry(&lock->wait_list, struct mutex_waiter, list);
+	mutex_lifecycle_notify(lock, first->task == current ?
+			       MUTEX_LIFECYCLE_ACQUIRE : MUTEX_LIFECYCLE_STEAL);
+}
+
 /*
  * Returns: __mutex_owner(lock) on failure or NULL on success.
  */
-static inline struct task_struct *__mutex_trylock_common(struct mutex *lock, bool handoff)
+static inline struct task_struct *__mutex_trylock_common(struct mutex *lock, bool handoff,
+							 bool wait_lock_held)
 {
 	unsigned long owner, curr = (unsigned long)current;
+	bool took_wait_lock = false;
 
 	owner = atomic_long_read(&lock->owner);
 	for (;;) { /* must loop, can race against a flag */
@@ -131,12 +159,33 @@ static inline struct task_struct *__mutex_trylock_common(struct mutex *lock, boo
 			task = curr;
 		}
 
+		/*
+		 * Serialize contended owner and handoff-flag changes, even
+		 * while no probe is registered. Registration can race a CAS.
+		 */
+		if (IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT) &&
+		    (flags & MUTEX_FLAG_WAITERS) && !wait_lock_held) {
+			raw_spin_lock(&lock->wait_lock);
+			wait_lock_held = true;
+			took_wait_lock = true;
+			owner = atomic_long_read(&lock->owner);
+			continue;
+		}
+
 		if (atomic_long_try_cmpxchg_acquire(&lock->owner, &owner, task | flags)) {
-			if (task == curr)
-				return NULL;
+			if (task == curr) {
+				if (IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT) &&
+				    (flags & MUTEX_FLAG_WAITERS) &&
+				    (!__owner_task(owner) || (owner & MUTEX_FLAG_PICKUP)))
+					mutex_lifecycle_acquire(lock, owner);
+				owner = 0;
+			}
 			break;
 		}
 	}
+
+	if (took_wait_lock)
+		raw_spin_unlock(&lock->wait_lock);
 
 	return __owner_task(owner);
 }
@@ -146,7 +195,7 @@ static inline struct task_struct *__mutex_trylock_common(struct mutex *lock, boo
  */
 static inline bool __mutex_trylock_or_handoff(struct mutex *lock, bool handoff)
 {
-	return !__mutex_trylock_common(lock, handoff);
+	return !__mutex_trylock_common(lock, handoff, false);
 }
 
 /*
@@ -154,7 +203,12 @@ static inline bool __mutex_trylock_or_handoff(struct mutex *lock, bool handoff)
  */
 static inline bool __mutex_trylock(struct mutex *lock)
 {
-	return !__mutex_trylock_common(lock, false);
+	return !__mutex_trylock_common(lock, false, false);
+}
+
+static inline bool __mutex_trylock_locked(struct mutex *lock)
+{
+	return !__mutex_trylock_common(lock, false, true);
 }
 
 #ifndef CONFIG_DEBUG_LOCK_ALLOC
@@ -309,7 +363,7 @@ EXPORT_SYMBOL(mutex_lock);
  */
 static inline struct task_struct *__mutex_trylock_or_owner(struct mutex *lock)
 {
-	return __mutex_trylock_common(lock, false);
+	return __mutex_trylock_common(lock, false, false);
 }
 
 static inline
@@ -630,6 +684,8 @@ __mutex_lock_common(struct mutex *lock, unsigned int state, unsigned int subclas
 	trace_contention_begin(lock, LCB_F_MUTEX | LCB_F_SPIN);
 	if (__mutex_trylock(lock) ||
 	    mutex_optimistic_spin(lock, ww_ctx, NULL)) {
+		/* The spinner has dropped OSQ and the trylock has dropped wait_lock. */
+		mutex_lifecycle_kick();
 		/* got the lock, yay! */
 		lock_acquired(&lock->dep_map, ip);
 		if (ww_ctx)
@@ -644,7 +700,7 @@ __mutex_lock_common(struct mutex *lock, unsigned int state, unsigned int subclas
 	/*
 	 * After waiting to acquire the wait_lock, try again.
 	 */
-	if (__mutex_trylock(lock)) {
+	if (__mutex_trylock_locked(lock)) {
 		if (ww_ctx)
 			__ww_mutex_check_waiters(lock, ww_ctx);
 
@@ -661,6 +717,8 @@ __mutex_lock_common(struct mutex *lock, unsigned int state, unsigned int subclas
 	if (!use_ww_ctx) {
 		/* Default to FIFO for ordinary mutexes. */
 		__mutex_add_waiter(lock, &waiter, &lock->wait_list, true);
+		if (IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT))
+			mutex_lifecycle_notify(lock, MUTEX_LIFECYCLE_WAIT);
 	} else {
 		/*
 		 * Add in stamp order, waking up waiters that must kill
@@ -683,7 +741,7 @@ __mutex_lock_common(struct mutex *lock, unsigned int state, unsigned int subclas
 		 * before testing the error conditions to make sure we pick up
 		 * the handoff.
 		 */
-		if (__mutex_trylock(lock))
+		if (__mutex_trylock_locked(lock))
 			goto acquired;
 
 		/*
@@ -703,6 +761,7 @@ __mutex_lock_common(struct mutex *lock, unsigned int state, unsigned int subclas
 		}
 
 		raw_spin_unlock(&lock->wait_lock);
+		mutex_lifecycle_kick();
 		schedule_preempt_disabled();
 
 		first = __mutex_waiter_is_first(lock, &waiter);
@@ -740,6 +799,8 @@ acquired:
 			__ww_mutex_check_waiters(lock, ww_ctx);
 	}
 
+	if (IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT) && !use_ww_ctx)
+		mutex_lifecycle_notify(lock, MUTEX_LIFECYCLE_WAIT_ACQUIRED);
 	__mutex_remove_waiter(lock, &waiter);
 
 	debug_mutex_free_waiter(&waiter);
@@ -753,6 +814,7 @@ skip_wait:
 		ww_mutex_lock_acquired(ww, ww_ctx);
 
 	raw_spin_unlock(&lock->wait_lock);
+	mutex_lifecycle_kick();
 	preempt_enable();
 	trace_android_vh_record_mutex_lock_starttime(current, jiffies);
 	return 0;
@@ -760,10 +822,13 @@ skip_wait:
 err:
 	__set_current_state(TASK_RUNNING);
 	trace_android_vh_mutex_wait_finish(lock);
+	if (IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT) && !use_ww_ctx)
+		mutex_lifecycle_notify(lock, MUTEX_LIFECYCLE_WAIT_CANCEL);
 	__mutex_remove_waiter(lock, &waiter);
 err_early_kill:
 	trace_contention_end(lock, ret);
 	raw_spin_unlock(&lock->wait_lock);
+	mutex_lifecycle_kick();
 	debug_mutex_free_waiter(&waiter);
 	mutex_release(&lock->dep_map, ip);
 	preempt_enable();
@@ -813,6 +878,7 @@ int ww_mutex_trylock(struct ww_mutex *ww, struct ww_acquire_ctx *ww_ctx)
 		ww_ctx->wounded = 0;
 
 	if (__mutex_trylock(&ww->base)) {
+		mutex_lifecycle_kick();
 		ww_mutex_set_context_fastpath(ww, ww_ctx);
 		mutex_acquire_nest(&ww->base.dep_map, 0, 1, &ww_ctx->dep_map, _RET_IP_);
 		return 1;
@@ -933,6 +999,7 @@ static noinline void __sched __mutex_unlock_slowpath(struct mutex *lock, unsigne
 	struct task_struct *next = NULL;
 	DEFINE_WAKE_Q(wake_q);
 	unsigned long owner;
+	bool release_locked = false;
 
 	mutex_release(&lock->dep_map, ip);
 
@@ -940,13 +1007,18 @@ static noinline void __sched __mutex_unlock_slowpath(struct mutex *lock, unsigne
 	 * Release the lock before (potentially) taking the spinlock such that
 	 * other contenders can get on with things ASAP.
 	 *
-	 * Except when HANDOFF, in that case we must not clear the owner field,
-	 * but instead set it to the top waiter.
+	 * Handoff must publish the top waiter while holding wait_lock. With
+	 * lifecycle notifications, serialize contended release there as well.
 	 */
 	owner = atomic_long_read(&lock->owner);
 	for (;;) {
 		MUTEX_WARN_ON(__owner_task(owner) != current);
 		MUTEX_WARN_ON(owner & MUTEX_FLAG_PICKUP);
+
+		if (IS_ENABLED(CONFIG_MOTO_MUTEX_INHERIT) && (owner & MUTEX_FLAG_WAITERS)) {
+			release_locked = true;
+			break;
+		}
 
 		if (owner & MUTEX_FLAG_HANDOFF)
 			break;
@@ -973,13 +1045,23 @@ static noinline void __sched __mutex_unlock_slowpath(struct mutex *lock, unsigne
 		wake_q_add(&wake_q, next);
 	}
 
-	if (owner & MUTEX_FLAG_HANDOFF)
+	if (release_locked) {
+		owner = atomic_long_read(&lock->owner);
+		if (!(owner & MUTEX_FLAG_HANDOFF))
+			next = NULL;
 		__mutex_handoff(lock, next);
+		if (owner & MUTEX_FLAG_WAITERS)
+			mutex_lifecycle_notify(lock, next ? MUTEX_LIFECYCLE_HANDOFF :
+					       MUTEX_LIFECYCLE_RELEASE);
+	} else if (owner & MUTEX_FLAG_HANDOFF) {
+		__mutex_handoff(lock, next);
+	}
 
 	trace_android_vh_mutex_unlock_slowpath(lock);
 	raw_spin_unlock(&lock->wait_lock);
 
 	wake_up_q(&wake_q);
+	mutex_lifecycle_kick();
 
 	trace_android_vh_mutex_wakeup_patch(lock);
 }
@@ -1119,6 +1201,7 @@ int __sched mutex_trylock(struct mutex *lock)
 
 	locked = __mutex_trylock(lock);
 	if (locked) {
+		mutex_lifecycle_kick();
 		trace_android_vh_record_mutex_lock_starttime(current, jiffies);
 		mutex_acquire(&lock->dep_map, 0, 1, _RET_IP_);
 	}

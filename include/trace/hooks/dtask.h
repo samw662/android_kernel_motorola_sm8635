@@ -18,6 +18,37 @@ struct task_struct;
 struct percpu_rw_semaphore;
 struct rq;
 
+#ifndef _TRACE_HOOK_MUTEX_LIFECYCLE_TYPES
+#define _TRACE_HOOK_MUTEX_LIFECYCLE_TYPES
+enum mutex_lifecycle_event {
+	MUTEX_LIFECYCLE_WAIT,
+	MUTEX_LIFECYCLE_WAIT_ACQUIRED,
+	MUTEX_LIFECYCLE_WAIT_CANCEL,
+	MUTEX_LIFECYCLE_ACQUIRE,
+	MUTEX_LIFECYCLE_STEAL,
+	MUTEX_LIFECYCLE_RELEASE,
+	MUTEX_LIFECYCLE_HANDOFF,
+	MUTEX_LIFECYCLE_PICKUP,
+};
+#endif
+
+/*
+ * Called with lock->wait_lock held. Task is the actor and owner is the owner
+ * at the event (NULL if unowned). Both pointers are borrowed for the callback.
+ * Wait events are for ordinary mutex waiters only; owner events may include
+ * wound/wait mutexes. ACQUIRE is a free lock taken by its first waiter,
+ * STEAL is a free lock taken ahead of that waiter, and PICKUP acknowledges
+ * a previously reported HANDOFF. Registration does not replay prior waits.
+ * Callbacks must not sleep or acquire a mutex wait_lock.
+ */
+DECLARE_HOOK(android_vh_mutex_lifecycle,
+	     TP_PROTO(struct mutex *lock, enum mutex_lifecycle_event event,
+		      struct task_struct *task, struct task_struct *owner),
+	     TP_ARGS(lock, event, task, owner));
+/* Kick work after the mutex path has released wait_lock and OSQ. */
+DECLARE_HOOK(android_vh_mutex_lifecycle_kick,
+	     TP_PROTO(struct task_struct *task),
+	     TP_ARGS(task));
 DECLARE_HOOK(android_vh_mutex_wait_start,
 	TP_PROTO(struct mutex *lock),
 	TP_ARGS(lock));

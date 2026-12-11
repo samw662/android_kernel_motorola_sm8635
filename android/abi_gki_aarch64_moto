@@ -520,6 +520,8 @@
   __tracepoint_android_vh_mem_cgroup_css_online
   __tracepoint_android_vh_mem_cgroup_free
   __tracepoint_android_vh_mem_cgroup_id_remove
+  __tracepoint_android_vh_mutex_lifecycle
+  __tracepoint_android_vh_mutex_lifecycle_kick
   __tracepoint_android_vh_mutex_unlock_slowpath
   __tracepoint_android_vh_mutex_wait_start
   __tracepoint_android_vh_record_pcpu_rwsem_time_early
