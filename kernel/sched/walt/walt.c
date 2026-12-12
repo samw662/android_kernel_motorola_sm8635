@@ -3487,6 +3487,12 @@ static int __sched_set_group_id(struct task_struct *p, unsigned int group_id)
 		return -EINVAL;
 
 	raw_spin_lock_irqsave(&p->pi_lock, flags);
+	/* do_task_dead() publishes TASK_DEAD under pi_lock. */
+	if (group_id && READ_ONCE(p->__state) == TASK_DEAD) {
+		rc = -ESRCH;
+		goto unlock_pi;
+	}
+
 	write_lock(&related_thread_group_lock);
 
 	/* Switching from one group to another directly is not permitted */
@@ -3505,6 +3511,7 @@ static int __sched_set_group_id(struct task_struct *p, unsigned int group_id)
 	rc = add_task_to_group(p, grp);
 done:
 	write_unlock(&related_thread_group_lock);
+unlock_pi:
 	raw_spin_unlock_irqrestore(&p->pi_lock, flags);
 
 	return rc;
@@ -3895,6 +3902,7 @@ static void walt_update_irqload(struct rq *rq)
 }
 
 __read_mostly int nr_big_cpus;
+static DEFINE_RAW_SPINLOCK(pipeline_update_lock);
 static DEFINE_RAW_SPINLOCK(pipeline_lock);
 static struct walt_task_struct *pipeline_wts[WALT_NR_CPUS];
 int pipeline_nr;
@@ -3991,6 +3999,7 @@ static inline void pipeline_set_boost(bool boost, int flag)
 	static bool isolation_boost;
 	struct walt_sched_cluster *cluster;
 
+	/* The rollover path holds pipeline_update_lock through notification. */
 	if (!boost)
 		enable_pipeline_boost &= ~(1 << flag);
 	else
@@ -4125,8 +4134,6 @@ bool find_heaviest_topapp(u64 window_start)
 		}
 	}
 
-	pipeline_set_boost(true, AUTO_PIPELINE);
-
 	/* start with non-prime cpus chosen for this chipset (e.g. golds) */
 	cpumask_and(&last_available_big_cpus, cpu_online_mask, &cpus_for_pipeline);
 	cpumask_andnot(&last_available_big_cpus, &last_available_big_cpus, cpu_halt_mask);
@@ -4178,6 +4185,9 @@ bool find_heaviest_topapp(u64 window_start)
 
 	raw_spin_unlock(&heavy_lock);
 	raw_spin_unlock_irqrestore(&grp->lock, flags);
+
+	/* Notifying core control can take the worker task's pi_lock. */
+	pipeline_set_boost(true, AUTO_PIPELINE);
 	return true;
 }
 
@@ -4657,6 +4667,7 @@ static void walt_irq_work(struct irq_work *irq_work)
 {
 	cpumask_t lock_cpus;
 	struct walt_rq *wrq;
+	unsigned long flags;
 	int level;
 	int cpu;
 	bool is_migration = false, is_asym_migration = false, is_shared_rail_migration = false;
@@ -4715,11 +4726,16 @@ static void walt_irq_work(struct irq_work *irq_work)
 
 	if (!is_migration) {
 		wrq = &per_cpu(walt_rq, cpu_of(this_rq()));
+
+		/* Order pipeline decisions and notifications across rollovers. */
+		raw_spin_lock_irqsave(&pipeline_update_lock, flags);
 		found_topapp = find_heaviest_topapp(wrq->window_start);
 		/* found_topapp should force rearrangement */
 		rearrange_heavy(wrq->window_start, found_topapp);
 		rearrange_pipeline_preferred_cpus(wrq->window_start);
 		pipeline_reset_boost();
+		raw_spin_unlock_irqrestore(&pipeline_update_lock, flags);
+
 		core_ctl_check(wrq->window_start, wakeup_ctr_sum);
 	}
 }
@@ -5660,8 +5676,6 @@ static int walt_init_stop_handler(void *data)
 
 	atomic64_set(&walt_irq_work_lastq_ws, tick_sched_clock);
 
-	create_default_coloc_group();
-
 	walt_update_cluster_topology();
 
 	walt_disabled = false;
@@ -5714,6 +5728,7 @@ static void walt_init(struct work_struct *work)
 
 	register_syscore_ops(&walt_syscore_ops);
 	BUG_ON(alloc_related_thread_groups());
+	create_default_coloc_group();
 	walt_init_cycle_counter();
 	init_clusters();
 	walt_init_tg_pointers();
