@@ -10,10 +10,6 @@ ifneq ($(filter m y,$(CONFIG_MOTO_MUTEX_INHERIT)),)
 	EXTRA_CFLAGS += -DCONFIG_MOTO_MUTEX_INHERIT
 endif
 
-ifneq ($(filter m y,$(CONFIG_MOTO_RWSEM_INHERIT)),)
-	EXTRA_CFLAGS += -DCONFIG_MOTO_RWSEM_INHERIT
-endif
-
 ifneq ($(filter m y,$(CONFIG_MOTO_FUTEX_INHERIT)),)
 	EXTRA_CFLAGS += -DCONFIG_MOTO_FUTEX_INHERIT
 endif
@@ -28,9 +24,7 @@ moto_sched-y += locking/locking_main.o
 ifneq ($(filter m y,$(CONFIG_MOTO_MUTEX_INHERIT)),)
 moto_sched-y += locking/mutex.o
 endif
-ifneq ($(filter m y,$(CONFIG_MOTO_RWSEM_INHERIT)),)
-moto_sched-y += locking/rwsem.o
-endif
+moto_sched-$(CONFIG_MOTO_RWSEM_INHERIT) += locking/rwsem.o
 ifneq ($(filter m y,$(CONFIG_MOTO_FUTEX_INHERIT)),)
 moto_sched-y += locking/futex.o
 endif

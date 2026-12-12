@@ -58,11 +58,18 @@ void unregister_futex_vendor_hooks(void);
 #endif
 
 #ifdef CONFIG_MOTO_RWSEM_INHERIT
+#include <trace/hooks/rwsem.h>
+
+void moto_rwsem_lifecycle(void *unused, struct rw_semaphore *sem,
+			  enum rwsem_lifecycle_event event,
+			  struct task_struct *actor, struct task_struct *writer);
+void moto_rwsem_close_sync(void);
 int register_rwsem_vendor_hooks(void);
 void unregister_rwsem_vendor_hooks(void);
 #endif
 
 #ifdef CONFIG_MOTO_MUTEX_INHERIT
+void moto_mutex_kick(void *unused, struct task_struct *task);
 int register_mutex_vendor_hooks(void);
 void unregister_mutex_vendor_hooks(void);
 int moto_mutex_mvp_prio(struct task_struct *task);

@@ -15,18 +15,32 @@
 #include <linux/workqueue.h>
 #include <kernel/sched/sched.h>
 #include <trace/hooks/dtask.h>
+#include <trace/hooks/rwsem.h>
 
 #include "../msched_common.h"
 #include "locking_main.h"
 
 #define MOTO_MUTEX_WAIT_MAX	4096
 #define MOTO_MUTEX_TASK_MAX	(2 * MOTO_MUTEX_WAIT_MAX + 16)
+#define MOTO_DONATION_DOMAINS	(1 + IS_ENABLED(CONFIG_MOTO_RWSEM_INHERIT))
 #define MOTO_MUTEX_RANKS	(UX_PRIO_HIGHEST - UX_PRIO_OTHER + 1)
 #define MOTO_MUTEX_REFRESH_BATCH	16
 
 struct moto_mutex_bin {
 	u64 present;
 	u16 count[MOTO_MUTEX_RANKS];
+};
+
+enum donation_lock_type {
+	DONATION_MUTEX,
+	DONATION_RWSEM,
+};
+
+enum donation_event {
+	DONATION_WAIT,
+	DONATION_REMOVE,
+	DONATION_SET_OWNER,
+	DONATION_GRANT_WRITER,
 };
 
 struct moto_mutex_state;
@@ -43,17 +57,28 @@ struct moto_mutex_task {
 	u16 owned;
 	bool propagate;
 	bool refreshing;
+#ifdef CONFIG_MOTO_RWSEM_INHERIT
+	/* Cache this domain's vote for publication with the peer domain. */
+	u8 rank;
+	u8 domain;
+#endif
 	u8 vote[UX_DEPTH_MAX];
-	struct moto_mutex_bin incoming[UX_DEPTH_MAX];
+	struct moto_mutex_bin incoming[];
 };
 
 struct moto_mutex_state {
 	struct rb_node node;
-	struct mutex *key; /* Opaque identity. */
+	const void *key; /* Compared only within the same lock type. */
+	enum donation_lock_type type;
 	struct moto_mutex_task *owner;
 	struct llist_node free;
 	u16 waiters;
-	struct moto_mutex_bin incoming[UX_DEPTH_MAX];
+#ifdef CONFIG_MOTO_RWSEM_INHERIT
+	bool sync_pending;
+	refcount_t refs;
+	struct rcu_head sync_rcu;
+#endif
+	struct moto_mutex_bin incoming[];
 };
 
 /* A topology change modifies the inputs of at most two owners. */
@@ -62,10 +87,23 @@ struct moto_mutex_updates {
 	unsigned int count;
 };
 
-static struct rb_root mutex_tasks = RB_ROOT;
-static struct rb_root mutex_waits = RB_ROOT;
-static struct moto_mutex_task *task_pool;
-static struct moto_mutex_state *mutex_pool;
+struct donation_pool {
+	struct rb_root tasks;
+	struct rb_root locks;
+	void *task_pool;
+	void *lock_pool;
+	size_t task_bytes;
+	size_t lock_bytes;
+	struct llist_head free_tasks;
+	struct llist_head free_locks;
+	unsigned int waiters;
+};
+
+/* A task present in both domains uses one slot in each. Only ranks cross domains. */
+static struct donation_pool pools[MOTO_DONATION_DOMAINS];
+#ifdef CONFIG_MOTO_RWSEM_INHERIT
+static bool rwsem_sync_closed;
+#endif
 static struct workqueue_struct *refresh_wq;
 static LIST_HEAD(refresh_tasks);
 static struct work_struct refresh_work;
@@ -73,12 +111,9 @@ static bool refresh_armed;
 static bool refresh_paused;
 static int donor_mask;
 static u64 donor_generation;
-static LLIST_HEAD(free_tasks);
-static LLIST_HEAD(free_mutexes);
-static unsigned int tracked_waiters;
 /* Serialize proc policy writes with WALT mask transactions. */
 static DEFINE_MUTEX(mutex_policy_lock);
-/* Process context only: core wait_lock -> donation_lock, without rq locking. */
+/* Core wait_lock -> donation_lock. Reader grant callbacks can run with IRQs off. */
 static DEFINE_RAW_SPINLOCK(donation_lock);
 /* RCU returns task records from softirq context, without donation_lock. */
 static DEFINE_RAW_SPINLOCK(pool_lock);
@@ -105,12 +140,21 @@ static struct llist_node *moto_mutex_pool_get(struct llist_head *pool)
 	return entry;
 }
 
+static enum donation_lock_type task_domain(const struct moto_mutex_task *entry)
+{
+#ifdef CONFIG_MOTO_RWSEM_INHERIT
+	return entry->domain;
+#else
+	return DONATION_MUTEX;
+#endif
+}
+
 static void moto_mutex_task_free(struct rcu_head *rcu)
 {
 	struct moto_mutex_task *entry = container_of(rcu, struct moto_mutex_task, rcu);
 
 	put_task_struct(entry->task);
-	moto_mutex_pool_put(&free_tasks, &entry->free);
+	moto_mutex_pool_put(&pools[task_domain(entry)].free_tasks, &entry->free);
 }
 
 static void moto_mutex_task_put(struct moto_mutex_task *entry)
@@ -119,9 +163,10 @@ static void moto_mutex_task_put(struct moto_mutex_task *entry)
 		call_rcu(&entry->rcu, moto_mutex_task_free);
 }
 
-static struct moto_mutex_task *moto_mutex_task_lookup(struct task_struct *task, bool create)
+static struct moto_mutex_task *
+moto_mutex_task_lookup(struct task_struct *task, enum donation_lock_type type, bool create)
 {
-	struct rb_node **link = &mutex_tasks.rb_node, *parent = NULL;
+	struct rb_node **link = &pools[type].tasks.rb_node, *parent = NULL;
 	struct moto_mutex_task *entry;
 	struct llist_node *free;
 	unsigned long key = (unsigned long)task;
@@ -136,17 +181,24 @@ static struct moto_mutex_task *moto_mutex_task_lookup(struct task_struct *task, 
 
 	if (!create)
 		return NULL;
-	free = moto_mutex_pool_get(&free_tasks);
+	free = moto_mutex_pool_get(&pools[type].free_tasks);
 	if (!free)
 		return NULL;
 
 	entry = llist_entry(free, struct moto_mutex_task, free);
-	memset(entry, 0, sizeof(*entry));
-	entry->task = get_task_struct(task);
+	memset(entry, 0, pools[type].task_bytes);
+	if (!refcount_inc_not_zero(&task->usage)) {
+		moto_mutex_pool_put(&pools[type].free_tasks, &entry->free);
+		return NULL;
+	}
+#ifdef CONFIG_MOTO_RWSEM_INHERIT
+	entry->domain = type;
+#endif
+	entry->task = task;
 	INIT_LIST_HEAD(&entry->refresh);
 	refcount_set(&entry->refs, 1);
 	rb_link_node(&entry->node, parent, link);
-	rb_insert_color(&entry->node, &mutex_tasks);
+	rb_insert_color(&entry->node, &pools[type].tasks);
 	return entry;
 }
 
@@ -154,14 +206,15 @@ static void moto_mutex_task_prune(struct moto_mutex_task *entry)
 {
 	if (entry && !entry->waiting && !entry->owned &&
 	    list_empty(&entry->refresh) && !entry->refreshing) {
-		rb_erase(&entry->node, &mutex_tasks);
+		rb_erase(&entry->node, &pools[task_domain(entry)].tasks);
 		moto_mutex_task_put(entry);
 	}
 }
 
-static struct moto_mutex_state *moto_mutex_lookup(struct mutex *lock, bool create)
+static struct moto_mutex_state *moto_mutex_lookup(const void *lock, enum donation_lock_type type,
+						  bool create)
 {
-	struct rb_node **link = &mutex_waits.rb_node, *parent = NULL;
+	struct rb_node **link = &pools[type].locks.rb_node, *parent = NULL;
 	struct moto_mutex_state *state;
 	struct llist_node *free;
 	unsigned long key = (unsigned long)lock;
@@ -176,16 +229,29 @@ static struct moto_mutex_state *moto_mutex_lookup(struct mutex *lock, bool creat
 
 	if (!create)
 		return NULL;
-	free = moto_mutex_pool_get(&free_mutexes);
+	free = moto_mutex_pool_get(&pools[type].free_locks);
 	if (!free)
 		return NULL;
 
 	state = llist_entry(free, struct moto_mutex_state, free);
-	memset(state, 0, sizeof(*state));
+	memset(state, 0, pools[type].lock_bytes);
 	state->key = lock;
+	state->type = type;
 	rb_link_node(&state->node, parent, link);
-	rb_insert_color(&state->node, &mutex_waits);
+	rb_insert_color(&state->node, &pools[type].locks);
+#ifdef CONFIG_MOTO_RWSEM_INHERIT
+	refcount_set(&state->refs, 1);
+#endif
 	return state;
+}
+
+static void donation_state_put(struct moto_mutex_state *state)
+{
+#ifdef CONFIG_MOTO_RWSEM_INHERIT
+	if (!refcount_dec_and_test(&state->refs))
+		return;
+#endif
+	moto_mutex_pool_put(&pools[state->type].free_locks, &state->free);
 }
 
 static u8 moto_mutex_max(const struct moto_mutex_bin *bin, u8 exclude)
@@ -241,11 +307,12 @@ static void moto_mutex_set_owner(struct moto_mutex_state *state, struct moto_mut
 	if (owner)
 		owner->owned++;
 
-	for (depth = 0; depth < UX_DEPTH_MAX; depth++) {
+	for (depth = 0; depth < (state->type == DONATION_RWSEM ? 1 : UX_DEPTH_MAX); depth++) {
 		struct moto_mutex_bin *bin = &state->incoming[depth];
 
 		if (previous) {
-			moto_mutex_replace(&previous->incoming[depth], moto_mutex_max(bin, 0), 0);
+			moto_mutex_replace(&previous->incoming[depth],
+					   moto_mutex_max(bin, 0), 0);
 			if (previous->waiting == state)
 				moto_mutex_replace(bin, 0, previous->vote[depth]);
 		}
@@ -254,7 +321,8 @@ static void moto_mutex_set_owner(struct moto_mutex_state *state, struct moto_mut
 			/* The handoff recipient must never donate to itself. */
 			if (owner->waiting == state)
 				moto_mutex_replace(bin, owner->vote[depth], 0);
-			moto_mutex_replace(&owner->incoming[depth], 0, moto_mutex_max(bin, 0));
+			moto_mutex_replace(&owner->incoming[depth],
+					   0, moto_mutex_max(bin, 0));
 		}
 	}
 	state->owner = owner;
@@ -262,7 +330,8 @@ static void moto_mutex_set_owner(struct moto_mutex_state *state, struct moto_mut
 
 static struct moto_mutex_task *moto_mutex_next(struct moto_mutex_task *entry)
 {
-	struct moto_mutex_task *owner = entry->waiting ? entry->waiting->owner : NULL;
+	struct moto_mutex_task *owner = entry->waiting && entry->waiting->type == DONATION_MUTEX ?
+					entry->waiting->owner : NULL;
 
 	return owner != entry ? owner : NULL;
 }
@@ -331,6 +400,36 @@ static u8 moto_mutex_rank(struct moto_mutex_task *entry)
 	return rank;
 }
 
+static void moto_publish_rank(struct moto_mutex_task *entry)
+{
+	struct moto_task_struct *mts = get_moto_task_struct(entry->task);
+	u8 rank;
+
+#ifdef CONFIG_MOTO_RWSEM_INHERIT
+	enum donation_lock_type type = task_domain(entry);
+	struct moto_mutex_task *peer;
+
+	rank = type == DONATION_MUTEX ? moto_mutex_rank(entry) :
+					moto_mutex_max(&entry->incoming[0], 0);
+	entry->rank = rank;
+	peer = moto_mutex_task_lookup(entry->task,
+				      type == DONATION_MUTEX ? DONATION_RWSEM : DONATION_MUTEX,
+				      false);
+	if (peer)
+		rank = max(rank, peer->rank);
+#else
+	rank = moto_mutex_rank(entry);
+#endif
+	if (mts->mutex_mvp_pending == rank)
+		return;
+	WRITE_ONCE(mts->mutex_mvp_pending, rank);
+	entry->generation++;
+	if (list_empty(&entry->refresh) && !entry->refreshing) {
+		refcount_inc(&entry->refs);
+		list_add_tail(&entry->refresh, &refresh_tasks);
+	}
+}
+
 static void moto_mutex_update(struct moto_mutex_updates *updates,
 			      struct moto_mutex_task *old, struct moto_mutex_task *owner)
 {
@@ -351,20 +450,8 @@ static void moto_mutex_update(struct moto_mutex_updates *updates,
 		}
 	}
 
-	for (i = 0; i < updates->count; i++) {
-		struct moto_mutex_task *entry = updates->tasks[i];
-		struct moto_task_struct *mts = get_moto_task_struct(entry->task);
-		u8 rank = moto_mutex_rank(entry);
-
-		if (mts->mutex_mvp_pending != rank) {
-			WRITE_ONCE(mts->mutex_mvp_pending, rank);
-			entry->generation++;
-			if (list_empty(&entry->refresh) && !entry->refreshing) {
-				refcount_inc(&entry->refs);
-				list_add_tail(&entry->refresh, &refresh_tasks);
-			}
-		}
-	}
+	for (i = 0; i < updates->count; i++)
+		moto_publish_rank(updates->tasks[i]);
 }
 
 static bool moto_mutex_policy_current(void)
@@ -399,6 +486,7 @@ static void moto_mutex_refresh(struct moto_mutex_task *entry)
 
 static void moto_mutex_refresh_work(struct work_struct *work)
 {
+	unsigned long flags;
 	unsigned int i;
 	bool again;
 
@@ -407,9 +495,9 @@ static void moto_mutex_refresh_work(struct work_struct *work)
 		u64 generation;
 		bool retry;
 
-		raw_spin_lock(&donation_lock);
+		raw_spin_lock_irqsave(&donation_lock, flags);
 		if (refresh_paused || list_empty(&refresh_tasks)) {
-			raw_spin_unlock(&donation_lock);
+			raw_spin_unlock_irqrestore(&donation_lock, flags);
 			break;
 		}
 
@@ -417,57 +505,109 @@ static void moto_mutex_refresh_work(struct work_struct *work)
 		list_del_init(&entry->refresh);
 		entry->refreshing = true;
 		generation = entry->generation;
-		raw_spin_unlock(&donation_lock);
+		raw_spin_unlock_irqrestore(&donation_lock, flags);
 
 		moto_mutex_refresh(entry);
 
-		raw_spin_lock(&donation_lock);
+		raw_spin_lock_irqsave(&donation_lock, flags);
 		entry->refreshing = false;
 		retry = generation != entry->generation;
 		if (retry)
 			list_add_tail(&entry->refresh, &refresh_tasks);
 		else
 			moto_mutex_task_prune(entry);
-		raw_spin_unlock(&donation_lock);
+		raw_spin_unlock_irqrestore(&donation_lock, flags);
 
 		if (!retry)
 			moto_mutex_task_put(entry);
 	}
 
 	/* The same lock serializes disarming with publication and subsequent kicks. */
-	raw_spin_lock(&donation_lock);
+	raw_spin_lock_irqsave(&donation_lock, flags);
 	again = !refresh_paused && !list_empty(&refresh_tasks);
 	if (!again)
 		refresh_armed = false;
-	raw_spin_unlock(&donation_lock);
+	raw_spin_unlock_irqrestore(&donation_lock, flags);
 
 	if (again)
 		queue_work(refresh_wq, &refresh_work);
 }
 
-static void moto_mutex_kick(void *unused, struct task_struct *task)
+void moto_mutex_kick(void *unused, struct task_struct *task)
 {
+	unsigned long flags;
 	bool queue = false;
 
 	if (!moto_mutex_policy_current())
 		return;
 
-	raw_spin_lock(&donation_lock);
+	raw_spin_lock_irqsave(&donation_lock, flags);
 	if (moto_mutex_policy_current() && !refresh_paused &&
 	    !refresh_armed && !list_empty(&refresh_tasks)) {
 		refresh_armed = true;
 		queue = true;
 	}
-	raw_spin_unlock(&donation_lock);
+	raw_spin_unlock_irqrestore(&donation_lock, flags);
 
 	if (queue)
 		queue_work(refresh_wq, &refresh_work);
 }
 
-static void moto_mutex_lifecycle(void *unused, struct mutex *lock,
-				 enum mutex_lifecycle_event event,
-				 struct task_struct *task, struct task_struct *owner)
+#ifdef CONFIG_MOTO_RWSEM_INHERIT
+/*
+ * An enrolled waiter keeps the semaphore alive until its removal hook.
+ * Hold donation_lock from the identity check through the last dereference.
+ * The callback reference pins the old record across cancellation and reuse
+ * of the semaphore address. Never dereference the key of a detached record.
+ */
+static void rwsem_sync_writer(struct rcu_head *rcu)
 {
+	struct moto_mutex_state *state = container_of(rcu, struct moto_mutex_state, sync_rcu);
+	struct moto_mutex_task *old, *owner = NULL;
+	struct task_struct *writer;
+	unsigned long flags;
+
+	rcu_read_lock();
+	raw_spin_lock_irqsave(&donation_lock, flags);
+	state->sync_pending = false;
+	if (rwsem_sync_closed || refresh_paused || !moto_mutex_policy_current() ||
+	    moto_mutex_lookup(state->key, DONATION_RWSEM, false) != state)
+		goto unlock;
+
+	old = state->owner;
+	writer = rwsem_writer_rcu(state->key);
+	if (writer == (old ? old->task : NULL))
+		goto unlock;
+	if (writer)
+		owner = moto_mutex_task_lookup(writer, DONATION_RWSEM, true);
+	moto_mutex_set_owner(state, owner);
+	if (old)
+		moto_publish_rank(old);
+	if (owner)
+		moto_publish_rank(owner);
+	moto_mutex_task_prune(old);
+unlock:
+	raw_spin_unlock_irqrestore(&donation_lock, flags);
+	moto_mutex_kick(NULL, current);
+	rcu_read_unlock();
+	donation_state_put(state);
+}
+
+void moto_rwsem_close_sync(void)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&donation_lock, flags);
+	rwsem_sync_closed = true;
+	raw_spin_unlock_irqrestore(&donation_lock, flags);
+}
+#endif
+
+static void donation_lifecycle(const void *lock, enum donation_lock_type type,
+			       enum donation_event event, struct task_struct *task,
+			       struct task_struct *owner)
+{
+	unsigned long flags;
 	struct moto_mutex_updates updates = {};
 	struct moto_mutex_task *waiter = NULL, *old_owner = NULL, *new_owner = NULL;
 	struct moto_mutex_state *state;
@@ -476,99 +616,161 @@ static void moto_mutex_lifecycle(void *unused, struct mutex *lock,
 	u8 prio = 0;
 	unsigned int i;
 
-	if (!moto_mutex_policy_current())
+	/* Removal must serialize with a deferred reader even during mask changes. */
+	if (type == DONATION_MUTEX && !moto_mutex_policy_current())
 		return;
-	if (event == MUTEX_LIFECYCLE_WAIT) {
+	if (event == DONATION_WAIT) {
 		/* Read the policy published before this generation was opened. */
 		generation = smp_load_acquire(&donor_generation);
-		if (READ_ONCE(refresh_paused))
+		if (!moto_mutex_policy_current() || READ_ONCE(refresh_paused))
 			return;
 		prio = moto_mutex_donor_prio(task, &propagate);
+		if (type == DONATION_RWSEM && !prio)
+			return;
 	}
 
-	raw_spin_lock(&donation_lock);
-	if (!moto_mutex_policy_current())
+	raw_spin_lock_irqsave(&donation_lock, flags);
+	if (!moto_mutex_policy_current() &&
+	    !(type == DONATION_RWSEM &&
+	      (event == DONATION_REMOVE || event == DONATION_GRANT_WRITER)))
 		goto unlock;
 
-	state = moto_mutex_lookup(lock, false);
+	state = moto_mutex_lookup(lock, type, false);
 	if (state)
 		old_owner = state->owner;
 
 	switch (event) {
-	case MUTEX_LIFECYCLE_WAIT:
-		if (refresh_paused || generation != donor_generation ||
-		    tracked_waiters == MOTO_MUTEX_WAIT_MAX)
+	case DONATION_WAIT:
+		if (refresh_paused || generation != donor_generation)
+			goto unlock;
+		if (pools[type].waiters == MOTO_MUTEX_WAIT_MAX)
 			break;
-		waiter = moto_mutex_task_lookup(task, true);
+		waiter = moto_mutex_task_lookup(task, type, true);
 		if (!waiter || waiter->waiting)
 			break;
 		if (!state)
-			state = moto_mutex_lookup(lock, true);
+			state = moto_mutex_lookup(lock, type, true);
 		if (!state)
 			break;
+#ifdef CONFIG_MOTO_RWSEM_INHERIT
+		if (type == DONATION_RWSEM && !owner && !rwsem_sync_closed &&
+		    !state->sync_pending) {
+			state->sync_pending = true;
+			refcount_inc(&state->refs);
+			call_rcu(&state->sync_rcu, rwsem_sync_writer);
+		}
+#endif
 		waiter->waiting = state;
-		waiter->propagate = propagate;
+		waiter->propagate = type == DONATION_MUTEX && propagate;
 		state->waiters++;
-		tracked_waiters++;
+		pools[type].waiters++;
 		moto_mutex_set_vote(waiter, 0, prio);
-		if (propagate) {
+		if (waiter->propagate) {
 			for (i = 1; i < UX_DEPTH_MAX; i++)
 				moto_mutex_set_vote(waiter, i,
 						    moto_mutex_max(&waiter->incoming[i - 1], 0));
 		}
-		if (owner != (old_owner ? old_owner->task : NULL)) {
-			new_owner = owner ? moto_mutex_task_lookup(owner, true) : NULL;
-			moto_mutex_set_owner(state, new_owner);
-		}
 		changed = true;
 		break;
-	case MUTEX_LIFECYCLE_WAIT_ACQUIRED:
-	case MUTEX_LIFECYCLE_WAIT_CANCEL:
+	case DONATION_REMOVE:
+	case DONATION_GRANT_WRITER:
 		if (!state)
 			break;
-		waiter = moto_mutex_task_lookup(task, false);
+		waiter = moto_mutex_task_lookup(task, type, false);
 		if (!waiter || waiter->waiting != state)
 			break;
-		for (i = 0; i < UX_DEPTH_MAX; i++)
+		for (i = 0; i < (type == DONATION_RWSEM ? 1 : UX_DEPTH_MAX); i++)
 			moto_mutex_set_vote(waiter, i, 0);
 		waiter->waiting = NULL;
-		tracked_waiters--;
+		pools[type].waiters--;
 		changed = true;
 		if (!--state->waiters) {
 			moto_mutex_set_owner(state, NULL);
-			rb_erase(&state->node, &mutex_waits);
-			moto_mutex_pool_put(&free_mutexes, &state->free);
+			rb_erase(&state->node, &pools[type].locks);
+			donation_state_put(state);
 			state = NULL;
 		}
 		break;
-	case MUTEX_LIFECYCLE_ACQUIRE:
-	case MUTEX_LIFECYCLE_STEAL:
-	case MUTEX_LIFECYCLE_RELEASE:
-	case MUTEX_LIFECYCLE_HANDOFF:
-	case MUTEX_LIFECYCLE_PICKUP:
-		if (state && owner != (old_owner ? old_owner->task : NULL)) {
-			new_owner = owner ? moto_mutex_task_lookup(owner, true) : NULL;
-			moto_mutex_set_owner(state, new_owner);
-			changed = true;
-		}
+	case DONATION_SET_OWNER:
 		break;
+	}
+
+	/* A queued writer can win even if its own enrollment exhausted the pool. */
+	if (event == DONATION_WAIT && !changed)
+		goto prune;
+	if (state && event != DONATION_REMOVE && owner != (old_owner ? old_owner->task : NULL)) {
+		new_owner = owner ? moto_mutex_task_lookup(owner, type, true) : NULL;
+		moto_mutex_set_owner(state, new_owner);
+		changed = true;
 	}
 
 	if (state)
 		new_owner = state->owner;
-	if (changed)
+	if (changed && type == DONATION_MUTEX) {
 		moto_mutex_update(&updates, old_owner, new_owner);
+	} else if (changed) {
+		if (old_owner)
+			moto_publish_rank(old_owner);
+		if (new_owner && old_owner != new_owner)
+			moto_publish_rank(new_owner);
+	}
+prune:
 	if (old_owner != new_owner)
 		moto_mutex_task_prune(old_owner);
 	if (waiter != old_owner && waiter != new_owner)
 		moto_mutex_task_prune(waiter);
 unlock:
-	raw_spin_unlock(&donation_lock);
+	raw_spin_unlock_irqrestore(&donation_lock, flags);
 }
+
+static void moto_mutex_lifecycle(void *unused, struct mutex *lock,
+				 enum mutex_lifecycle_event event,
+				 struct task_struct *task, struct task_struct *owner)
+{
+	enum donation_event op = DONATION_SET_OWNER;
+
+	if (event == MUTEX_LIFECYCLE_WAIT)
+		op = DONATION_WAIT;
+	else if (event == MUTEX_LIFECYCLE_WAIT_ACQUIRED || event == MUTEX_LIFECYCLE_WAIT_CANCEL)
+		op = DONATION_REMOVE;
+	donation_lifecycle(lock, DONATION_MUTEX, op, task, owner);
+}
+
+#ifdef CONFIG_MOTO_RWSEM_INHERIT
+void moto_rwsem_lifecycle(void *unused, struct rw_semaphore *sem,
+			  enum rwsem_lifecycle_event event,
+			  struct task_struct *actor, struct task_struct *writer)
+{
+	enum donation_event op;
+
+	switch (event) {
+	case RWSEM_WAIT_READ:
+	case RWSEM_WAIT_WRITE:
+		op = DONATION_WAIT;
+		break;
+	case RWSEM_READ_GRANTED:
+	case RWSEM_WAIT_CANCEL:
+		op = DONATION_REMOVE;
+		break;
+	case RWSEM_WRITE_GRANTED:
+		op = DONATION_GRANT_WRITER;
+		break;
+	case RWSEM_WRITER_ACQUIRED:
+	case RWSEM_WRITER_RETIRED:
+		op = DONATION_SET_OWNER;
+		break;
+	default:
+		return;
+	}
+	donation_lifecycle(sem, DONATION_RWSEM, op, actor, writer);
+}
+#endif
 
 static void moto_mutex_clear_donations(void)
 {
-	struct rb_root states, tasks;
+	unsigned long flags;
+	struct rb_root states[MOTO_DONATION_DOMAINS], tasks[MOTO_DONATION_DOMAINS];
+	unsigned int i;
 	struct rb_node *node;
 	struct moto_mutex_task *entry, *next;
 	LIST_HEAD(canceled);
@@ -577,55 +779,63 @@ static void moto_mutex_clear_donations(void)
 	synchronize_rcu();
 	cancel_work_sync(&refresh_work);
 
-	raw_spin_lock(&donation_lock);
+	raw_spin_lock_irqsave(&donation_lock, flags);
 	list_splice_init(&refresh_tasks, &canceled);
 	refresh_armed = false;
-	states = mutex_waits;
-	tasks = mutex_tasks;
-	mutex_waits = RB_ROOT;
-	mutex_tasks = RB_ROOT;
-	tracked_waiters = 0;
-	raw_spin_unlock(&donation_lock);
+	for (i = 0; i < ARRAY_SIZE(pools); i++) {
+		states[i] = pools[i].locks;
+		tasks[i] = pools[i].tasks;
+		pools[i].locks = RB_ROOT;
+		pools[i].tasks = RB_ROOT;
+		pools[i].waiters = 0;
+	}
+	raw_spin_unlock_irqrestore(&donation_lock, flags);
 
 	list_for_each_entry_safe(entry, next, &canceled, refresh) {
 		list_del_init(&entry->refresh);
 		moto_mutex_task_put(entry);
 	}
-	while ((node = rb_first(&states))) {
-		struct moto_mutex_state *state = rb_entry(node, struct moto_mutex_state, node);
+	for (i = 0; i < ARRAY_SIZE(pools); i++) {
+		while ((node = rb_first(&states[i]))) {
+			struct moto_mutex_state *state;
 
-		rb_erase(node, &states);
-		moto_mutex_pool_put(&free_mutexes, &state->free);
-	}
-	while ((node = rb_first(&tasks))) {
-		entry = rb_entry(node, struct moto_mutex_task, node);
-		rb_erase(node, &tasks);
-		WRITE_ONCE(get_moto_task_struct(entry->task)->mutex_mvp_pending, 0);
-		moto_mutex_refresh(entry);
-		moto_mutex_task_put(entry);
-		cond_resched();
+			state = rb_entry(node, struct moto_mutex_state, node);
+			rb_erase(node, &states[i]);
+			donation_state_put(state);
+		}
+		while ((node = rb_first(&tasks[i]))) {
+			entry = rb_entry(node, struct moto_mutex_task, node);
+			rb_erase(node, &tasks[i]);
+			WRITE_ONCE(get_moto_task_struct(entry->task)->mutex_mvp_pending, 0);
+			moto_mutex_refresh(entry);
+			moto_mutex_task_put(entry);
+			cond_resched();
+		}
 	}
 }
 
 static void moto_mutex_quiesce(void)
 {
+	unsigned long flags;
 	/* Existing waiters can still depart until the graph is detached. */
-	raw_spin_lock(&donation_lock);
+	raw_spin_lock_irqsave(&donation_lock, flags);
 	WRITE_ONCE(refresh_paused, true);
-	raw_spin_unlock(&donation_lock);
+	raw_spin_unlock_irqrestore(&donation_lock, flags);
 
 	moto_mutex_clear_donations();
 }
 
 static void moto_mutex_publish_policy(int mask)
 {
-	raw_spin_lock(&donation_lock);
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&donation_lock, flags);
 	/* Publish the cleared ranks before readers accept the new donor policy. */
 	smp_store_release(&donor_mask, mask);
 	/* Publish policy inputs before a waiter can sample the new generation. */
 	smp_store_release(&donor_generation, donor_generation + 1);
 	WRITE_ONCE(refresh_paused, false);
-	raw_spin_unlock(&donation_lock);
+	raw_spin_unlock_irqrestore(&donation_lock, flags);
 }
 
 void moto_mutex_mask_begin(void)
@@ -673,24 +883,45 @@ void moto_mutex_set_boost_pid(int pid)
 	mutex_unlock(&mutex_policy_lock);
 }
 
-int register_mutex_vendor_hooks(void)
+static void donation_free_pools(void)
 {
 	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(pools); i++) {
+		kvfree(pools[i].lock_pool);
+		kvfree(pools[i].task_pool);
+	}
+}
+
+int register_mutex_vendor_hooks(void)
+{
+	unsigned int i, j;
 	int ret = -ENOMEM;
 
 	BUILD_BUG_ON(MOTO_MUTEX_RANKS > 64 || MOTO_MUTEX_WAIT_MAX > U16_MAX);
 
-	task_pool = kvcalloc(MOTO_MUTEX_TASK_MAX, sizeof(*task_pool), GFP_KERNEL);
-	mutex_pool = kvcalloc(MOTO_MUTEX_WAIT_MAX, sizeof(*mutex_pool), GFP_KERNEL);
-	if (!task_pool || !mutex_pool)
-		goto free_pools;
+	for (i = 0; i < ARRAY_SIZE(pools); i++) {
+		struct donation_pool *pool = &pools[i];
+		struct moto_mutex_task *task;
+		struct moto_mutex_state *lock;
+		unsigned int depths = i == DONATION_MUTEX ? UX_DEPTH_MAX : 1;
 
-	init_llist_head(&free_tasks);
-	init_llist_head(&free_mutexes);
-	for (i = 0; i < MOTO_MUTEX_TASK_MAX; i++)
-		__llist_add(&task_pool[i].free, &free_tasks);
-	for (i = 0; i < MOTO_MUTEX_WAIT_MAX; i++)
-		__llist_add(&mutex_pool[i].free, &free_mutexes);
+		pool->task_bytes = struct_size(task, incoming, depths);
+		pool->lock_bytes = struct_size(lock, incoming, depths);
+		pool->task_pool = kvcalloc(MOTO_MUTEX_TASK_MAX, pool->task_bytes, GFP_KERNEL);
+		pool->lock_pool = kvcalloc(MOTO_MUTEX_WAIT_MAX, pool->lock_bytes, GFP_KERNEL);
+		if (!pool->task_pool || !pool->lock_pool)
+			goto free_pools;
+
+		for (j = 0; j < MOTO_MUTEX_TASK_MAX; j++) {
+			task = pool->task_pool + j * pool->task_bytes;
+			__llist_add(&task->free, &pool->free_tasks);
+		}
+		for (j = 0; j < MOTO_MUTEX_WAIT_MAX; j++) {
+			lock = pool->lock_pool + j * pool->lock_bytes;
+			__llist_add(&lock->free, &pool->free_locks);
+		}
+	}
 
 	refresh_wq = alloc_workqueue("moto_mutex_refresh", WQ_UNBOUND | WQ_HIGHPRI, 1);
 	if (!refresh_wq)
@@ -709,8 +940,7 @@ int register_mutex_vendor_hooks(void)
 destroy_wq:
 	destroy_workqueue(refresh_wq);
 free_pools:
-	kvfree(mutex_pool);
-	kvfree(task_pool);
+	donation_free_pools();
 	return ret;
 }
 
@@ -722,6 +952,5 @@ void unregister_mutex_vendor_hooks(void)
 	moto_mutex_quiesce();
 	destroy_workqueue(refresh_wq);
 	rcu_barrier();
-	kvfree(mutex_pool);
-	kvfree(task_pool);
+	donation_free_pools();
 }

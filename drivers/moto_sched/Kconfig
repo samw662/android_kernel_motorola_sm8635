@@ -26,11 +26,11 @@ config MOTO_RWSEM_LIFECYCLE
 	  callbacks. Consumers may defer scheduler updates to the kick hook.
 
 config MOTO_RWSEM_INHERIT
-    tristate "rwsem inherit"
-    depends on SCHED_MOTO_UNFAIR
-    default n
-    help
-      boost rwsem owner for the blocked ux thread.
+	bool "Exclusive-writer rwsem priority donation"
+	depends on MOTO_MUTEX_INHERIT && MOTO_RWSEM_LIFECYCLE
+	help
+	  Use separate bounded accounting pools and the WALT refresh worker
+	  to donate native waiter priority to an exclusive rwsem writer.
 
 config MOTO_MUTEX_INHERIT
     tristate "mutex inherit"
