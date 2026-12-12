@@ -11,6 +11,38 @@
  */
 struct rw_semaphore;
 struct rwsem_waiter;
+struct task_struct;
+
+#ifndef _TRACE_HOOK_RWSEM_LIFECYCLE_TYPES
+#define _TRACE_HOOK_RWSEM_LIFECYCLE_TYPES
+enum rwsem_lifecycle_event {
+	RWSEM_WAIT_READ,
+	RWSEM_WAIT_WRITE,
+	RWSEM_WAIT_CANCEL,
+	RWSEM_READ_GRANTED,
+	RWSEM_WRITE_GRANTED,
+	RWSEM_WRITER_ACQUIRED,
+	RWSEM_WRITER_RETIRED,
+};
+#endif
+
+/*
+ * Called under wait_lock. actor is the waiter or transitioning writer.
+ * Enrollment supplies a borrowed writer under RCU; take a live reference
+ * before retaining it. WRITE_GRANTED consumes the actor's queued wait and
+ * assigns it as writer in one operation. Observers must tolerate unknown
+ * waiters after registration. A fast writer that acquired from zero does
+ * not issue WRITER_ACQUIRED. An enrolled waiter with an unknown writer
+ * can resample after a grace period while its enrollment pins the lock.
+ * Defer scheduler work to the kick hook.
+ */
+DECLARE_HOOK(android_vh_rwsem_lifecycle,
+	     TP_PROTO(struct rw_semaphore *sem, enum rwsem_lifecycle_event event,
+		      struct task_struct *actor, struct task_struct *writer),
+	     TP_ARGS(sem, event, actor, writer));
+DECLARE_HOOK(android_vh_rwsem_lifecycle_kick,
+	     TP_PROTO(struct task_struct *task),
+	     TP_ARGS(task));
 DECLARE_HOOK(android_vh_rwsem_init,
 	TP_PROTO(struct rw_semaphore *sem),
 	TP_ARGS(sem));

@@ -104,6 +104,10 @@ static inline int rwsem_is_locked(struct rw_semaphore *sem)
 #define DECLARE_RWSEM(name) \
 	struct rw_semaphore name = __RWSEM_INITIALIZER(name)
 
+#ifdef CONFIG_MOTO_RWSEM_LIFECYCLE
+struct task_struct *rwsem_writer_rcu(const struct rw_semaphore *sem);
+#endif
+
 extern void __init_rwsem(struct rw_semaphore *sem, const char *name,
 			 struct lock_class_key *key);
 

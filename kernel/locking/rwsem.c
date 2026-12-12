@@ -270,6 +270,69 @@ static inline bool rwsem_read_trylock(struct rw_semaphore *sem, long *cntp)
 	return false;
 }
 
+static inline void rwsem_lifecycle(struct rw_semaphore *sem,
+				   enum rwsem_lifecycle_event event,
+				   struct task_struct *actor,
+				   struct task_struct *writer)
+{
+	if (IS_ENABLED(CONFIG_MOTO_RWSEM_LIFECYCLE)) {
+		lockdep_assert_held(&sem->wait_lock);
+		trace_android_vh_rwsem_lifecycle(sem, event, actor, writer);
+	}
+}
+
+static inline void rwsem_lifecycle_kick(void)
+{
+	if (IS_ENABLED(CONFIG_MOTO_RWSEM_LIFECYCLE))
+		trace_android_vh_rwsem_lifecycle_kick(current);
+}
+
+#ifdef CONFIG_MOTO_RWSEM_LIFECYCLE
+/* Caller pins sem and takes a live task reference before leaving RCU. */
+struct task_struct *rwsem_writer_rcu(const struct rw_semaphore *sem)
+{
+	unsigned long owner;
+
+	RCU_LOCKDEP_WARN(!rcu_read_lock_held(), "rwsem writer sampled outside RCU");
+	if (!(atomic_long_read(&sem->count) & RWSEM_WRITER_LOCKED))
+		return NULL;
+	owner = atomic_long_read(&sem->owner);
+	return owner & RWSEM_OWNER_FLAGS_MASK ? NULL : (struct task_struct *)owner;
+}
+EXPORT_SYMBOL_GPL(rwsem_writer_rcu);
+#endif
+
+static void rwsem_enroll(struct rw_semaphore *sem, enum rwsem_lifecycle_event event)
+{
+#ifdef CONFIG_MOTO_RWSEM_LIFECYCLE
+	/* Publish WAITERS before sampling owner. Pairs with rwsem_writer_sync(). */
+	smp_mb();
+	rcu_read_lock();
+	rwsem_lifecycle(sem, event, current, rwsem_writer_rcu(sem));
+	rcu_read_unlock();
+#endif
+}
+
+static void rwsem_writer_sync(struct rw_semaphore *sem, enum rwsem_lifecycle_event event)
+{
+	unsigned long flags;
+
+	if (!IS_ENABLED(CONFIG_MOTO_RWSEM_LIFECYCLE))
+		return;
+
+	/* Publish or clear owner before testing WAITERS. Pairs with rwsem_enroll(). */
+	smp_mb();
+	if (!(atomic_long_read(&sem->count) & RWSEM_FLAG_WAITERS))
+		return;
+
+	raw_spin_lock_irqsave(&sem->wait_lock, flags);
+	if (!list_empty(&sem->wait_list))
+		rwsem_lifecycle(sem, event, current,
+				event == RWSEM_WRITER_ACQUIRED ? current : NULL);
+	raw_spin_unlock_irqrestore(&sem->wait_lock, flags);
+	rwsem_lifecycle_kick();
+}
+
 static inline bool rwsem_write_trylock(struct rw_semaphore *sem)
 {
 	long tmp = RWSEM_UNLOCKED_VALUE;
@@ -278,6 +341,10 @@ static inline bool rwsem_write_trylock(struct rw_semaphore *sem)
 	preempt_disable();
 	if (atomic_long_try_cmpxchg_acquire(&sem->count, &tmp, RWSEM_WRITER_LOCKED)) {
 		trace_android_vh_record_rwsem_lock_starttime(current, jiffies);
+		/*
+		 * A waiter racing this zero-count acquisition can resample
+		 * after an RCU grace period covering CAS and publication.
+		 */
 		rwsem_set_owner(sem);
 		ret = true;
 	}
@@ -411,9 +478,14 @@ rwsem_del_waiter(struct rw_semaphore *sem, struct rwsem_waiter *waiter)
 {
 	lockdep_assert_held(&sem->wait_lock);
 	list_del(&waiter->list);
+	rwsem_lifecycle(sem, RWSEM_WAIT_CANCEL, waiter->task, NULL);
 	if (likely(!list_empty(&sem->wait_list)))
 		return true;
 
+	if (IS_ENABLED(CONFIG_MOTO_RWSEM_LIFECYCLE)) {
+		/* Publish removal before a retiring writer can skip sync. */
+		smp_mb__before_atomic();
+	}
 	atomic_long_andnot(RWSEM_FLAG_HANDOFF | RWSEM_FLAG_WAITERS, &sem->count);
 	return false;
 }
@@ -583,6 +655,7 @@ static void rwsem_mark_wake(struct rw_semaphore *sem,
 		 * race with do_exit() by always holding a reference count
 		 * to the task to wakeup.
 		 */
+		rwsem_lifecycle(sem, RWSEM_READ_GRANTED, tsk, NULL);
 		smp_store_release(&waiter->task, NULL);
 		/*
 		 * Ensure issuing the wakeup (either by us or someone else)
@@ -615,6 +688,7 @@ rwsem_del_wake_waiter(struct rw_semaphore *sem, struct rwsem_waiter *waiter,
 	if (rwsem_del_waiter(sem, waiter) && first)
 		rwsem_mark_wake(sem, RWSEM_WAKE_ANY, wake_q);
 	raw_spin_unlock_irq(&sem->wait_lock);
+	rwsem_lifecycle_kick();
 	if (!wake_q_empty(wake_q))
 		wake_up_q(wake_q);
 }
@@ -687,6 +761,7 @@ static inline bool rwsem_try_write_lock(struct rw_semaphore *sem,
 	 */
 	list_del(&waiter->list);
 	rwsem_set_owner(sem);
+	rwsem_lifecycle(sem, RWSEM_WRITE_GRANTED, current, current);
 	return true;
 }
 
@@ -969,6 +1044,8 @@ static bool rwsem_optimistic_spin(struct rw_semaphore *sem)
 		cpu_relax();
 	}
 	osq_unlock(&sem->osq);
+	if (taken)
+		rwsem_writer_sync(sem, RWSEM_WRITER_ACQUIRED);
 	trace_android_vh_rwsem_opt_spin_finish(sem, taken);
 done:
 	preempt_enable();
@@ -1073,6 +1150,7 @@ wake_readers:
 				rwsem_mark_wake(sem, RWSEM_WAKE_READ_OWNED,
 						&wake_q);
 			raw_spin_unlock_irq(&sem->wait_lock);
+			rwsem_lifecycle_kick();
 			wake_up_q(&wake_q);
 		}
 		trace_android_vh_record_rwsem_lock_starttime(current, jiffies);
@@ -1119,10 +1197,12 @@ queue:
 
 	/* we're now waiting on the lock, but no longer actively locking */
 	count = atomic_long_add_return(adjustment, &sem->count);
+	rwsem_enroll(sem, RWSEM_WAIT_READ);
 
 	rwsem_cond_wake_waiter(sem, count, &wake_q);
 	trace_android_vh_rwsem_wake(sem);
 	raw_spin_unlock_irq(&sem->wait_lock);
+	rwsem_lifecycle_kick();
 
 	if (!wake_q_empty(&wake_q))
 		wake_up_q(&wake_q);
@@ -1200,6 +1280,7 @@ rwsem_down_write_slowpath(struct rw_semaphore *sem, int state)
 
 	/* we're now waiting on the lock */
 	if (rwsem_first_waiter(sem) != &waiter) {
+		rwsem_enroll(sem, RWSEM_WAIT_WRITE);
 		rwsem_cond_wake_waiter(sem, atomic_long_read(&sem->count),
 				       &wake_q);
 		if (!wake_q_empty(&wake_q)) {
@@ -1208,11 +1289,13 @@ rwsem_down_write_slowpath(struct rw_semaphore *sem, int state)
 			 * when a large number of readers are to be woken up.
 			 */
 			raw_spin_unlock_irq(&sem->wait_lock);
+			rwsem_lifecycle_kick();
 			wake_up_q(&wake_q);
 			raw_spin_lock_irq(&sem->wait_lock);
 		}
 	} else {
 		atomic_long_or(RWSEM_FLAG_WAITERS, &sem->count);
+		rwsem_enroll(sem, RWSEM_WAIT_WRITE);
 	}
 
 	trace_android_vh_rwsem_wake(sem);
@@ -1228,6 +1311,7 @@ rwsem_down_write_slowpath(struct rw_semaphore *sem, int state)
 		}
 
 		raw_spin_unlock_irq(&sem->wait_lock);
+		rwsem_lifecycle_kick();
 
 		if (signal_pending_state(state, current))
 			goto out_nolock;
@@ -1260,6 +1344,7 @@ trylock_again:
 	__set_current_state(TASK_RUNNING);
 	trace_android_vh_rwsem_write_wait_finish(sem);
 	raw_spin_unlock_irq(&sem->wait_lock);
+	rwsem_lifecycle_kick();
 	lockevent_inc(rwsem_wlock);
 	trace_contention_end(sem, 0);
 	trace_android_vh_record_rwsem_lock_starttime(current, jiffies);
@@ -1291,6 +1376,7 @@ static struct rw_semaphore *rwsem_wake(struct rw_semaphore *sem)
 	trace_android_vh_rwsem_wake_finish(sem);
 
 	raw_spin_unlock_irqrestore(&sem->wait_lock, flags);
+	rwsem_lifecycle_kick();
 	wake_up_q(&wake_q);
 
 	trace_android_vh_rwsem_wakeup_patch(sem);
@@ -1314,6 +1400,7 @@ static struct rw_semaphore *rwsem_downgrade_wake(struct rw_semaphore *sem)
 		rwsem_mark_wake(sem, RWSEM_WAKE_READ_OWNED, &wake_q);
 
 	raw_spin_unlock_irqrestore(&sem->wait_lock, flags);
+	rwsem_lifecycle_kick();
 	wake_up_q(&wake_q);
 
 	return sem;
@@ -1455,6 +1542,7 @@ static inline void __up_write(struct rw_semaphore *sem)
 
 	preempt_disable();
 	rwsem_clear_owner(sem);
+	rwsem_writer_sync(sem, RWSEM_WRITER_RETIRED);
 	tmp = atomic_long_fetch_add_release(-RWSEM_WRITER_LOCKED, &sem->count);
 	preempt_enable();
 	if (unlikely(tmp & RWSEM_FLAG_WAITERS))
@@ -1477,6 +1565,11 @@ static inline void __downgrade_write(struct rw_semaphore *sem)
 	 * write side. As such, rely on RELEASE semantics.
 	 */
 	DEBUG_RWSEMS_WARN_ON(rwsem_owner(sem) != current, sem);
+	if (IS_ENABLED(CONFIG_MOTO_RWSEM_LIFECYCLE)) {
+		/* End writer publication while count still excludes a successor. */
+		atomic_long_set(&sem->owner, 0);
+		rwsem_writer_sync(sem, RWSEM_WRITER_RETIRED);
+	}
 	tmp = atomic_long_fetch_add_release(
 		-RWSEM_WRITER_LOCKED+RWSEM_READER_BIAS, &sem->count);
 	rwsem_set_reader_owned(sem);

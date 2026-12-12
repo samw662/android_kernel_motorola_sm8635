@@ -18,6 +18,13 @@ config MOTO_SCHED_KWORKER
       the current task's policy, animator flag, launcher identity, and
       WALT group membership. This option is intended for isolated validation.
 
+config MOTO_RWSEM_LIFECYCLE
+	bool "Motorola rwsem lifecycle notifications"
+	depends on ANDROID_VENDOR_HOOKS && !PREEMPT_RT
+	help
+	  Report queued waiters and exclusive writer transitions to vendor
+	  callbacks. Consumers may defer scheduler updates to the kick hook.
+
 config MOTO_RWSEM_INHERIT
     tristate "rwsem inherit"
     depends on SCHED_MOTO_UNFAIR

@@ -387,6 +387,9 @@
   root_task_group
   rtnl_lock
   rtnl_unlock
+  rwsem_writer_rcu
+  __SCK__tp_func_android_vh_rwsem_lifecycle
+  __SCK__tp_func_android_vh_rwsem_lifecycle_kick
   sched_setscheduler_nocheck
   sched_show_task
   schedule
@@ -495,6 +498,8 @@
   __traceiter_android_vh_mutex_unlock_slowpath
   __traceiter_android_vh_mutex_wait_start
   __traceiter_android_vh_record_pcpu_rwsem_time_early
+  __traceiter_android_vh_rwsem_lifecycle
+  __traceiter_android_vh_rwsem_lifecycle_kick
   __traceiter_android_vh_rwsem_wake
   __traceiter_android_vh_rwsem_wake_finish
   __traceiter_android_vh_sysrq_crash
@@ -525,6 +530,8 @@
   __tracepoint_android_vh_mutex_unlock_slowpath
   __tracepoint_android_vh_mutex_wait_start
   __tracepoint_android_vh_record_pcpu_rwsem_time_early
+  __tracepoint_android_vh_rwsem_lifecycle
+  __tracepoint_android_vh_rwsem_lifecycle_kick
   __tracepoint_android_vh_rwsem_wake
   __tracepoint_android_vh_rwsem_wake_finish
   __tracepoint_android_vh_sysrq_crash
