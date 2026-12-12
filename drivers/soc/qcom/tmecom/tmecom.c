@@ -92,9 +92,12 @@ static bool tmecom_check_rx_done(struct tmecom *tdev)
 int tmecom_process_request(const void *reqbuf, size_t reqsize, void *respbuf,
 		size_t *respsize)
 {
-	struct tmecom *tdev = tmedev;
+	struct tmecom *tdev;
 	long time_left = 0;
 	int ret = 0;
+
+	/* Pair with probe to see the fully initialized request state. */
+	tdev = smp_load_acquire(&tmedev);
 
 	/*
 	 * Check to handle if probe is not successful or not completed yet
@@ -209,7 +212,7 @@ static const struct file_operations tmecom_debugfs_ops = {
 
 static void tmecom_receive_message(struct mbox_client *client, void *message)
 {
-	struct tmecom *tdev = dev_get_drvdata(client->dev);
+	struct tmecom *tdev = container_of(client, struct tmecom, cl);
 	struct qmp_pkt *pkt = NULL;
 
 	if (!message) {
@@ -239,6 +242,7 @@ static int tmecom_probe(struct platform_device *pdev)
 	if (!tdev)
 		return -ENOMEM;
 
+	tdev->dev = &pdev->dev;
 	tdev->cl.dev = &pdev->dev;
 	tdev->cl.tx_block = true;
 	tdev->cl.tx_tout = 500;
@@ -250,43 +254,35 @@ static int tmecom_probe(struct platform_device *pdev)
 		return -EINVAL;
 	snprintf(name, 32, "%s_send_message", label);
 
+	mutex_init(&tdev->lock);
+	init_waitqueue_head(&tdev->waitq);
+
+	tdev->txbuf = devm_kzalloc(&pdev->dev, MBOX_MAX_MSG_LEN, GFP_KERNEL);
+	if (!tdev->txbuf)
+		return -ENOMEM;
+
 	tdev->chan = mbox_request_channel(&tdev->cl, 0);
 	if (IS_ERR(tdev->chan)) {
 		dev_err(&pdev->dev, "failed to get mbox channel\n");
 		return PTR_ERR(tdev->chan);
 	}
 
-	mutex_init(&tdev->lock);
-
-	if (tdev->chan) {
-		tdev->txbuf =
-			devm_kzalloc(&pdev->dev, MBOX_MAX_MSG_LEN, GFP_KERNEL);
-		if (!tdev->txbuf) {
-			dev_err(&pdev->dev, "message buffer alloc faile\n");
-			return -ENOMEM;
-		}
-	}
-
-	init_waitqueue_head(&tdev->waitq);
-
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	debugfs_file = debugfs_create_file(name, 0220, NULL, tdev,
 			&tmecom_debugfs_ops);
-	if (!debugfs_file)
-		goto err;
+	if (!debugfs_file) {
+		mbox_free_channel(tdev->chan);
+		return -ENOMEM;
+	}
 #endif /* CONFIG_DEBUG_FS */
 
-	tdev->rx_done = false;
-	tdev->dev = &pdev->dev;
 	dev_set_drvdata(&pdev->dev, tdev);
 
-	tmedev = tdev;
+	/* Publish to request callers after channel binding has completed. */
+	smp_store_release(&tmedev, tdev);
 
 	dev_info(&pdev->dev, "tmecom probe success\n");
 	return 0;
-err:
-	mbox_free_channel(tdev->chan);
-	return -ENOMEM;
 }
 
 static int tmecom_remove(struct platform_device *pdev)

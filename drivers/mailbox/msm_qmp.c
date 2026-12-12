@@ -907,12 +907,6 @@ static int qmp_mbox_init(struct device_node *n, struct qmp_device *mdev)
 	mbox->ctrl.txdone_poll = false;
 	mbox->ctrl.of_xlate = qmp_mbox_of_xlate;
 
-	rc = mbox_controller_register(&mbox->ctrl);
-	if (rc) {
-		pr_err("%s: failed to register mbox controller %d\n", __func__,
-				rc);
-		return rc;
-	}
 	spin_lock_init(&mbox->tx_lock);
 	mutex_init(&mbox->state_lock);
 	mbox->local_state = LINK_DISCONNECTED;
@@ -924,6 +918,14 @@ static int qmp_mbox_init(struct device_node *n, struct qmp_device *mdev)
 	mbox->suspend_flag = false;
 
 	mdev->suspend_entry = false;
+
+	rc = mbox_controller_register(&mbox->ctrl);
+	if (rc) {
+		pr_err("%s: failed to register mbox controller %d\n", __func__,
+		       rc);
+		return rc;
+	}
+
 	mdev_add_mbox(mdev, mbox);
 	return 0;
 }
