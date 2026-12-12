@@ -16,6 +16,7 @@
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/kthread.h>
+#include <linux/jiffies.h>
 #include <linux/workqueue.h>
 #include <linux/mailbox/qmp.h>
 #include <linux/ipc_logging.h>
@@ -132,6 +133,9 @@ struct qmp_core_version {
  * @desc:		Reference to the mailbox descriptor in SMEM
  * @rx_disabled:	Disable rx if multiple client are sending from this mbox
  * @tx_sent:		True if tx is sent and remote proc has not sent ack
+ * @tx_deadline:	Jiffies deadline of the transfer protected by tx_lock
+ * @tx_abandoned:	The current transfer's client has released its channel
+ * @tx_stopping:	Controller teardown has closed TX admission
  * @idx_in_flight:	current channel idx whos tx is in flight
  * @mcore_mbox_offset:	Offset of mcore mbox from the msgram start
  * @mcore_mbox_size:	Size of the mcore mbox
@@ -155,6 +159,9 @@ struct qmp_mbox {
 	void __iomem *desc;
 	bool rx_disabled;
 	bool tx_sent;
+	bool tx_abandoned;
+	bool tx_stopping;
+	unsigned long tx_deadline;
 	u32 idx_in_flight;
 	u32 mcore_mbox_offset;
 	u32 mcore_mbox_size;
@@ -257,34 +264,79 @@ static void memcpy32_fromio(void *dest, void __iomem *src, size_t size)
 		*dest_local++ = ioread32(src_local++);
 }
 
-/**
- * qmp_notify_timeout() - Notify client of tx timeout with -ETIME
- * @work:	Structure for work that was scheduled.
+/*
+ * state_lock serializes retirement with ACK, reset and channel shutdown.
+ * The mailbox core holds chan->lock while we claim the TX so a new request
+ * on the same channel cannot replace the active request before it is detached.
  */
+static bool qmp_claim_tx(struct mbox_chan *chan, int result)
+{
+	struct qmp_mbox *mbox = chan->con_priv;
+	void __iomem *addr;
+	unsigned long flags;
+	bool notify = false;
+
+	spin_lock_irqsave(&mbox->tx_lock, flags);
+	if (!mbox->tx_sent || mbox->tx_stopping)
+		goto out;
+
+	addr = mbox->desc + mbox->mcore_mbox_offset;
+	if (result == -ETIME) {
+		QMP_ERR(mbox->mdev->ilc, "tx timeout for %d\n", mbox->idx_in_flight);
+		QMP_BUG(mbox->tx_sent);
+		iowrite32(0, addr);
+	} else {
+		if (ioread32(addr))
+			goto out;
+
+		QMP_INFO(mbox->mdev->ilc, "TX flag cleared, idx%d\n",
+			 mbox->idx_in_flight);
+	}
+
+	mbox->tx_sent = false;
+	cancel_delayed_work(&mbox->dwork);
+	notify = !mbox->tx_abandoned;
+out:
+	spin_unlock_irqrestore(&mbox->tx_lock, flags);
+	return notify;
+}
+
 static void qmp_notify_timeout(struct work_struct *work)
 {
 	struct delayed_work *dwork = to_delayed_work(work);
 	struct qmp_mbox *mbox = container_of(dwork, struct qmp_mbox, dwork);
-	struct mbox_chan *chan = &mbox->ctrl.chans[mbox->idx_in_flight];
-	int err = -ETIME;
+	struct mbox_chan *chan = NULL;
+	unsigned long flags, now;
+
+	mutex_lock(&mbox->state_lock);
+	spin_lock_irqsave(&mbox->tx_lock, flags);
+	if (mbox->tx_sent && !mbox->tx_stopping) {
+		now = jiffies;
+		/* This work may have started for an earlier transfer. */
+		if (time_before(now, mbox->tx_deadline))
+			mod_delayed_work(system_wq, dwork, mbox->tx_deadline - now);
+		else
+			chan = &mbox->ctrl.chans[mbox->idx_in_flight];
+	}
+	spin_unlock_irqrestore(&mbox->tx_lock, flags);
+
+	if (chan)
+		mbox_chan_txdone_if(chan, -ETIME, qmp_claim_tx);
+	mutex_unlock(&mbox->state_lock);
+}
+
+static void qmp_handle_tx_ack(struct qmp_mbox *mbox)
+{
+	struct mbox_chan *chan = NULL;
 	unsigned long flags;
 
 	spin_lock_irqsave(&mbox->tx_lock, flags);
-	if (!mbox->tx_sent) {
-		spin_unlock_irqrestore(&mbox->tx_lock, flags);
-		return;
-	}
-	QMP_ERR(mbox->mdev->ilc, "tx timeout for %d\n", mbox->idx_in_flight);
-	QMP_BUG(mbox->tx_sent);
-	iowrite32(0, mbox->desc + mbox->mcore_mbox_offset);
-	mbox->tx_sent = false;
+	if (mbox->tx_sent && !mbox->tx_stopping)
+		chan = &mbox->ctrl.chans[mbox->idx_in_flight];
 	spin_unlock_irqrestore(&mbox->tx_lock, flags);
-	mbox_chan_txdone(chan, err);
-}
 
-static inline void qmp_schedule_tx_timeout(struct qmp_mbox *mbox)
-{
-	schedule_delayed_work(&mbox->dwork, msecs_to_jiffies(QMP_TX_TOUT_MS));
+	if (chan)
+		mbox_chan_txdone_if(chan, 0, qmp_claim_tx);
 }
 
 /**
@@ -383,19 +435,26 @@ static int qmp_send_data(struct mbox_chan *chan, void *data)
 	struct qmp_device *mdev;
 	struct qmp_pkt *pkt = (struct qmp_pkt *)data;
 	void __iomem *addr;
-	unsigned long flags;
+	unsigned long flags, timeout;
 	u32 size;
 	int i;
 
-	if (!mbox || !data || !completion_done(&mbox->ch_complete))
+	if (!mbox || !data)
 		return -EINVAL;
 
 	mdev = mbox->mdev;
 
-	if (mdev->suspend_entry)
-		return -ENXIO;
-
 	spin_lock_irqsave(&mbox->tx_lock, flags);
+	if (!completion_done(&mbox->ch_complete)) {
+		spin_unlock_irqrestore(&mbox->tx_lock, flags);
+		return -EINVAL;
+	}
+
+	if (mbox->tx_stopping || READ_ONCE(mdev->suspend_entry)) {
+		spin_unlock_irqrestore(&mbox->tx_lock, flags);
+		return -ENXIO;
+	}
+
 	addr = mbox->desc + mbox->mcore_mbox_offset;
 	if (mbox->tx_sent) {
 		spin_unlock_irqrestore(&mbox->tx_lock, flags);
@@ -412,6 +471,7 @@ static int qmp_send_data(struct mbox_chan *chan, void *data)
 	/* readback to ensure write reflects in msgram */
 	size = ioread32(addr);
 	mbox->tx_sent = true;
+	mbox->tx_abandoned = false;
 	for (i = 0; i < mbox->ctrl.num_chans; i++) {
 		if (chan == &mbox->ctrl.chans[i])
 			mbox->idx_in_flight = i;
@@ -419,7 +479,9 @@ static int qmp_send_data(struct mbox_chan *chan, void *data)
 	QMP_INFO(mdev->ilc, "Copied buffer to msgram sz:%d i:%d\n",
 		 size, mbox->idx_in_flight);
 	send_irq(mdev);
-	qmp_schedule_tx_timeout(mbox);
+	timeout = msecs_to_jiffies(QMP_TX_TOUT_MS);
+	mbox->tx_deadline = jiffies + timeout;
+	mod_delayed_work(system_wq, &mbox->dwork, timeout);
 	spin_unlock_irqrestore(&mbox->tx_lock, flags);
 	return 0;
 }
@@ -433,8 +495,15 @@ static int qmp_send_data(struct mbox_chan *chan, void *data)
 static void qmp_shutdown(struct mbox_chan *chan)
 {
 	struct qmp_mbox *mbox = chan->con_priv;
+	unsigned long flags;
 
 	mutex_lock(&mbox->state_lock);
+	spin_lock_irqsave(&mbox->tx_lock, flags);
+	/* The hardware may still own the request after the client leaves. */
+	if (mbox->tx_sent && chan == &mbox->ctrl.chans[mbox->idx_in_flight])
+		mbox->tx_abandoned = true;
+	spin_unlock_irqrestore(&mbox->tx_lock, flags);
+
 	if (mbox->local_state <= LINK_CONNECTED) {
 		mbox->num_assigned--;
 		goto out;
@@ -555,10 +624,9 @@ static irqreturn_t qmp_irq_handler(int irq, void *priv)
  */
 static void __qmp_rx_worker(struct qmp_mbox *mbox)
 {
-	u32 msg_len, idx;
+	u32 msg_len;
 	struct mbox_desc desc;
 	struct qmp_device *mdev = mbox->mdev;
-	unsigned long flags;
 
 	memcpy_fromio(&desc, mbox->desc, sizeof(desc));
 	if (desc.magic != QMP_MAGIC)
@@ -657,23 +725,7 @@ static void __qmp_rx_worker(struct qmp_mbox *mbox)
 		if (msg_len && !mbox->rx_disabled)
 			qmp_recv_data(mbox, desc.ucore.mailbox_offset);
 
-		spin_lock_irqsave(&mbox->tx_lock, flags);
-		idx = mbox->idx_in_flight;
-		if (mbox->tx_sent) {
-			msg_len = ioread32(mbox->desc +
-						mbox->mcore_mbox_offset);
-			if (msg_len == 0) {
-				mbox->tx_sent = false;
-				cancel_delayed_work(&mbox->dwork);
-				QMP_INFO(mdev->ilc, "TX flag cleared, idx%d\n",
-					 idx);
-
-				spin_unlock_irqrestore(&mbox->tx_lock, flags);
-				mbox_chan_txdone(&mbox->ctrl.chans[idx], 0);
-				spin_lock_irqsave(&mbox->tx_lock, flags);
-			}
-		}
-		spin_unlock_irqrestore(&mbox->tx_lock, flags);
+		qmp_handle_tx_ack(mbox);
 		break;
 	case LOCAL_DISCONNECTING:
 		if (desc.mcore.ch_state_ack == QMP_MBOX_CH_DISCONNECTED &&
@@ -1102,17 +1154,30 @@ static int qmp_edge_init(struct platform_device *pdev)
 	return 0;
 }
 
-static int qmp_mbox_remove(struct platform_device *pdev)
+static void qmp_unregister_mboxes(struct qmp_device *mdev)
 {
-	struct qmp_device *mdev = platform_get_drvdata(pdev);
-	struct qmp_mbox *mbox = NULL;
-
-	disable_irq(mdev->rx_irq_line);
+	struct qmp_mbox *mbox;
+	unsigned long flags;
 
 	list_for_each_entry(mbox, &mdev->mboxes, list) {
+		if (!mdev->qmp) {
+			spin_lock_irqsave(&mbox->tx_lock, flags);
+			mbox->tx_stopping = true;
+			spin_unlock_irqrestore(&mbox->tx_lock, flags);
+			cancel_delayed_work_sync(&mbox->dwork);
+		}
 		mbox_controller_unregister(&mbox->ctrl);
 		kfree(mbox->rx_pkt.data);
 	}
+}
+
+static int qmp_mbox_remove(struct platform_device *pdev)
+{
+	struct qmp_device *mdev = platform_get_drvdata(pdev);
+
+	if (mdev->rx_irq_line)
+		disable_irq(mdev->rx_irq_line);
+	qmp_unregister_mboxes(mdev);
 	return 0;
 }
 
@@ -1148,7 +1213,7 @@ static int qmp_mbox_probe(struct platform_device *pdev)
 					IRQF_TRIGGER_RISING,
 					edge_node->name, (void *)mdev);
 	if (ret < 0) {
-		qmp_mbox_remove(pdev);
+		qmp_unregister_mboxes(mdev);
 		QMP_ERR(mdev->ilc, "request threaded irq on %d failed: %d\n",
 			mdev->rx_irq_line, ret);
 		return ret;
@@ -1173,7 +1238,7 @@ static int qmp_mbox_freeze(struct device *dev)
 {
 	struct qmp_device *mdev = dev_get_drvdata(dev);
 
-	mdev->suspend_entry = true;
+	WRITE_ONCE(mdev->suspend_entry, true);
 	dev_info(dev, "QMP: Hibernate entry\n");
 	return 0;
 }
@@ -1183,16 +1248,20 @@ static int qmp_mbox_restore(struct device *dev)
 	struct qmp_device *mdev = dev_get_drvdata(dev);
 	struct qmp_mbox *mbox;
 	struct device_node *edge_node = dev->of_node;
+	unsigned long flags;
 
 	/* skip negotiation if device has shim layer */
 	if (of_parse_phandle(edge_node, "qcom,qmp", 0))
 		goto end;
 
 	list_for_each_entry(mbox, &mdev->mboxes, list) {
+		mutex_lock(&mbox->state_lock);
 		mbox->local_state = LINK_DISCONNECTED;
-		init_completion(&mbox->link_complete);
-		init_completion(&mbox->ch_complete);
+		spin_lock_irqsave(&mbox->tx_lock, flags);
+		reinit_completion(&mbox->link_complete);
+		reinit_completion(&mbox->ch_complete);
 		mbox->tx_sent = false;
+		spin_unlock_irqrestore(&mbox->tx_lock, flags);
 		/*
 		 * set suspend flag to indicate self channel open is required
 		 * after restore operation
@@ -1201,12 +1270,16 @@ static int qmp_mbox_restore(struct device *dev)
 		/* Release rx packet buffer */
 		kfree(mbox->rx_pkt.data);
 		mbox->rx_pkt.data = NULL;
+		mutex_unlock(&mbox->state_lock);
+
+		/* TX stays suspended while the old timeout is drained. */
+		cancel_delayed_work_sync(&mbox->dwork);
 		if (mdev->early_boot)
 			__qmp_rx_worker(mbox);
 	}
 end:
 	if (mdev->suspend_entry)
-		mdev->suspend_entry = false;
+		WRITE_ONCE(mdev->suspend_entry, false);
 
 	dev_info(dev, "QMP: Hibernate exit\n");
 
@@ -1218,7 +1291,7 @@ static int qmp_mbox_suspend_noirq(struct device *dev)
 	struct qmp_device *mdev = dev_get_drvdata(dev);
 
 	if (pm_suspend_target_state == PM_SUSPEND_MEM) {
-		mdev->suspend_entry = true;
+		WRITE_ONCE(mdev->suspend_entry, true);
 		dev_info(dev, "QMP: Deep sleep entry\n");
 	}
 
