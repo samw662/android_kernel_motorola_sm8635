@@ -231,6 +231,9 @@ static const struct mbox_chan_ops ipcc_mbox_chan_ops = {
 	.shutdown = qcom_ipcc_mbox_shutdown,
 };
 
+/* A leaf doorbell can be rung while a client holds another mailbox lock. */
+static struct lock_class_key ipcc_chan_lock_key;
+
 static int qcom_ipcc_setup_mbox(struct qcom_ipcc *ipcc,
 				struct device_node *controller_dn)
 {
@@ -277,7 +280,7 @@ static int qcom_ipcc_setup_mbox(struct qcom_ipcc *ipcc,
 	mbox->txdone_irq = false;
 	mbox->txdone_poll = false;
 
-	return devm_mbox_controller_register(dev, mbox);
+	return 0;
 }
 
 static void qcom_ipcc_restore_unmask_irq(struct device *dev)
@@ -373,31 +376,40 @@ static int qcom_ipcc_probe(struct platform_device *pdev)
 
 	ret = qcom_ipcc_setup_mbox(ipcc, pdev->dev.of_node);
 	if (ret)
-		goto err_mbox;
+		goto err_domain;
 
 	ret = devm_request_irq(&pdev->dev, ipcc->irq, qcom_ipcc_irq_fn,
 			       IRQF_TRIGGER_HIGH | IRQF_NO_SUSPEND |
 			       IRQF_NO_THREAD, name, ipcc);
 	if (ret < 0) {
 		dev_err(&pdev->dev, "Failed to register the irq: %d\n", ret);
-		goto err_req_irq;
+		goto err_domain;
 	}
 
 	ipcc->hibernate_notif_block.notifier_call = qcom_ipcc_hibernation_cb;
 	ret = register_pm_notifier(&ipcc->hibernate_notif_block);
 	if (ret) {
 		dev_err(&pdev->dev, "Failed to register PM notifier: %d\n", ret);
-		goto err_req_irq;
+		goto err_irq;
+	}
+
+	if (ipcc->num_chans) {
+		ret = mbox_controller_register_with_lock_class(&ipcc->mbox,
+							       &ipcc_chan_lock_key,
+							       "ipcc_chan_lock");
+		if (ret)
+			goto err_notifier;
 	}
 
 	platform_set_drvdata(pdev, ipcc);
 
 	return 0;
 
-err_req_irq:
-	if (ipcc->num_chans)
-		mbox_controller_unregister(&ipcc->mbox);
-err_mbox:
+err_notifier:
+	unregister_pm_notifier(&ipcc->hibernate_notif_block);
+err_irq:
+	devm_free_irq(&pdev->dev, ipcc->irq, ipcc);
+err_domain:
 	irq_domain_remove(ipcc->irq_domain);
 
 	return ret;
@@ -408,7 +420,10 @@ static int qcom_ipcc_remove(struct platform_device *pdev)
 	struct qcom_ipcc *ipcc = platform_get_drvdata(pdev);
 
 	unregister_pm_notifier(&ipcc->hibernate_notif_block);
+	if (ipcc->num_chans)
+		mbox_controller_unregister(&ipcc->mbox);
 	disable_irq_wake(ipcc->irq);
+	devm_free_irq(&pdev->dev, ipcc->irq, ipcc);
 	irq_domain_remove(ipcc->irq_domain);
 
 	return 0;

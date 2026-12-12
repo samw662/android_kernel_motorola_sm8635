@@ -10,6 +10,7 @@
 #include <linux/completion.h>
 
 struct mbox_chan;
+struct lock_class_key;
 
 /**
  * struct mbox_chan_ops - methods to control mailbox channels
@@ -128,9 +129,14 @@ struct mbox_chan {
 };
 
 int mbox_controller_register(struct mbox_controller *mbox); /* can sleep */
+int mbox_controller_register_with_lock_class(struct mbox_controller *mbox,
+					     struct lock_class_key *key,
+					     const char *lock_name);
 void mbox_controller_unregister(struct mbox_controller *mbox); /* can sleep */
 void mbox_chan_received_data(struct mbox_chan *chan, void *data); /* atomic */
 void mbox_chan_txdone(struct mbox_chan *chan, int r); /* atomic */
+void mbox_chan_txdone_if(struct mbox_chan *chan, int r,
+			 bool (*claim)(struct mbox_chan *chan, int r));
 
 int devm_mbox_controller_register(struct device *dev,
 				  struct mbox_controller *mbox);

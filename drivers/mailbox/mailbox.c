@@ -90,12 +90,17 @@ exit:
 	}
 }
 
-static void tx_tick(struct mbox_chan *chan, int r)
+static void tx_tick(struct mbox_chan *chan, int r,
+		    bool (*claim)(struct mbox_chan *chan, int r))
 {
 	unsigned long flags;
 	void *mssg;
 
 	spin_lock_irqsave(&chan->lock, flags);
+	if (claim && !claim(chan, r)) {
+		spin_unlock_irqrestore(&chan->lock, flags);
+		return;
+	}
 	mssg = chan->active_req;
 	chan->active_req = NULL;
 	spin_unlock_irqrestore(&chan->lock, flags);
@@ -128,7 +133,7 @@ static enum hrtimer_restart txdone_hrtimer(struct hrtimer *hrtimer)
 		if (chan->active_req && chan->cl) {
 			txdone = chan->mbox->ops->last_tx_done(chan);
 			if (txdone)
-				tx_tick(chan, 0);
+				tx_tick(chan, 0, NULL);
 			else
 				resched = true;
 		}
@@ -175,15 +180,31 @@ EXPORT_SYMBOL_GPL(mbox_chan_received_data);
  */
 void mbox_chan_txdone(struct mbox_chan *chan, int r)
 {
+	mbox_chan_txdone_if(chan, r, NULL);
+}
+EXPORT_SYMBOL_GPL(mbox_chan_txdone);
+
+/**
+ * mbox_chan_txdone_if - Complete an IRQ-driven mailbox transmission
+ * @chan: Channel whose transmission may have completed.
+ * @r: Transmission result.
+ * @claim: Optional atomic callback to claim the completion.
+ *
+ * The callback runs under the channel lock, before the active request is
+ * detached. Returning false leaves the mailbox queue and client untouched.
+ */
+void mbox_chan_txdone_if(struct mbox_chan *chan, int r,
+			 bool (*claim)(struct mbox_chan *chan, int r))
+{
 	if (unlikely(!(chan->txdone_method & TXDONE_BY_IRQ))) {
 		dev_err(chan->mbox->dev,
 		       "Controller can't run the TX ticker\n");
 		return;
 	}
 
-	tx_tick(chan, r);
+	tx_tick(chan, r, claim);
 }
-EXPORT_SYMBOL_GPL(mbox_chan_txdone);
+EXPORT_SYMBOL_GPL(mbox_chan_txdone_if);
 
 /**
  * mbox_client_txdone - The way for a client to run the TX state machine.
@@ -201,7 +222,7 @@ void mbox_client_txdone(struct mbox_chan *chan, int r)
 		return;
 	}
 
-	tx_tick(chan, r);
+	tx_tick(chan, r, NULL);
 }
 EXPORT_SYMBOL_GPL(mbox_client_txdone);
 
@@ -280,7 +301,7 @@ int mbox_send_message(struct mbox_chan *chan, void *mssg)
 		ret = wait_for_completion_timeout(&chan->tx_complete, wait);
 		if (ret == 0) {
 			t = -ETIME;
-			tx_tick(chan, t);
+			tx_tick(chan, t, NULL);
 		}
 	}
 
@@ -311,7 +332,7 @@ int mbox_flush(struct mbox_chan *chan, unsigned long timeout)
 
 	ret = chan->mbox->ops->flush(chan, timeout);
 	if (ret < 0)
-		tx_tick(chan, ret);
+		tx_tick(chan, ret, NULL);
 
 	return ret;
 }
@@ -515,12 +536,16 @@ of_mbox_index_xlate(struct mbox_controller *mbox,
 }
 
 /**
- * mbox_controller_register - Register the mailbox controller
+ * mbox_controller_register_with_lock_class - Register a mailbox controller
  * @mbox:	Pointer to the mailbox controller.
+ * @key:	Static channel lock class key, or NULL for the default class.
+ * @lock_name:	Name with the same lifetime as @key.
  *
- * The controller driver registers its communication channels
+ * Set the class before making the channels visible to clients.
  */
-int mbox_controller_register(struct mbox_controller *mbox)
+int mbox_controller_register_with_lock_class(struct mbox_controller *mbox,
+					     struct lock_class_key *key,
+					     const char *lock_name)
 {
 	int i, txdone;
 
@@ -554,6 +579,8 @@ int mbox_controller_register(struct mbox_controller *mbox)
 		chan->mbox = mbox;
 		chan->txdone_method = txdone;
 		spin_lock_init(&chan->lock);
+		if (key)
+			lockdep_set_class_and_name(&chan->lock, key, lock_name);
 	}
 
 	if (!mbox->of_xlate)
@@ -564,6 +591,16 @@ int mbox_controller_register(struct mbox_controller *mbox)
 	mutex_unlock(&con_mutex);
 
 	return 0;
+}
+EXPORT_SYMBOL_GPL(mbox_controller_register_with_lock_class);
+
+/**
+ * mbox_controller_register - Register a mailbox controller with the default class
+ * @mbox:	Pointer to the mailbox controller.
+ */
+int mbox_controller_register(struct mbox_controller *mbox)
+{
+	return mbox_controller_register_with_lock_class(mbox, NULL, NULL);
 }
 EXPORT_SYMBOL_GPL(mbox_controller_register);
 
