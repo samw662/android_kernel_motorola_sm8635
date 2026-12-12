@@ -107,7 +107,8 @@ check-moto-sched: check-inputs
 	@set -eu; \
 	fragment="$(KERNEL_SRC)/arch/arm64/configs/vendor/ctwo.config"; \
 	for setting in CONFIG_MOTO_MUTEX_INHERIT=y CONFIG_PROVE_LOCKING=y CONFIG_DEBUG_ATOMIC_SLEEP=y \
-	    CONFIG_DEBUG_LIST=y '# CONFIG_MOTO_RWSEM_INHERIT is not set' '# CONFIG_MOTO_ENABLE_MDPF is not set'; do \
+	    CONFIG_DEBUG_LIST=y CONFIG_MOTO_RWSEM_LIFECYCLE=y CONFIG_MOTO_RWSEM_INHERIT=y \
+	    '# CONFIG_MOTO_RWSEM_INHERIT is not set' '# CONFIG_MOTO_ENABLE_MDPF is not set'; do \
 	  if grep -Fqx -- "$$setting" "$$fragment" && ! grep -Fqx -- "$$setting" "$(KERNEL_OUT)/.config"; then \
 	    printf 'Resolved CTWO config does not match requested setting: %s\n' "$$setting" >&2; \
 	    exit 1; \
@@ -128,16 +129,24 @@ check-moto-sched: check-inputs
 	for sym in set_moto_sched_ops set_moto_sched_enabled get_moto_sched_enabled walt_moto_uclamp_ready; do \
 	  check_export "$$sym" "$$walt_provider"; \
 	done; \
+	symbols=; \
 	if grep -Eq '^CONFIG_MOTO_MUTEX_INHERIT=(y|m)$$' "$(KERNEL_OUT)/.config"; then \
 	  check_export walt_refresh_inherited_mvp "$$walt_provider"; \
-	  for sym in __tracepoint_android_vh_mutex_lifecycle __tracepoint_android_vh_mutex_lifecycle_kick; do \
-	    check_export "$$sym" vmlinux; \
-	    grep -Eq "^[[:space:]]+$$sym$$" "$(KERNEL_SRC)/android/abi_gki_aarch64_moto" || { \
-	      printf 'Missing mutex lifecycle hook %s in Motorola KMI list\n' "$$sym" >&2; \
-	      exit 1; \
-	    }; \
+	  symbols="__tracepoint_android_vh_mutex_lifecycle __tracepoint_android_vh_mutex_lifecycle_kick"; \
+	fi; \
+	if grep -qx 'CONFIG_MOTO_RWSEM_LIFECYCLE=y' "$(KERNEL_OUT)/.config"; then \
+	  symbols="$$symbols rwsem_writer_rcu"; \
+	  for hook in android_vh_rwsem_lifecycle android_vh_rwsem_lifecycle_kick; do \
+	    symbols="$$symbols __tracepoint_$$hook __traceiter_$$hook __SCK__tp_func_$$hook"; \
 	  done; \
-	fi
+	fi; \
+	for sym in $$symbols; do \
+	  check_export "$$sym" vmlinux; \
+	  grep -Eq "^[[:space:]]+$$sym$$" "$(KERNEL_SRC)/android/abi_gki_aarch64_moto" || { \
+	    printf 'Missing symbol %s in Motorola KMI list\n' "$$sym" >&2; \
+	    exit 1; \
+	  }; \
+	done
 
 b2-moto-sched: check-moto-sched
 	+$(MAKE) -C $(KERNEL_SRC) $(KBUILD_ARGS) M=drivers/moto_sched modules
