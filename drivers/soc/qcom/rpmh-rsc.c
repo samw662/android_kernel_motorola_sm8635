@@ -1215,6 +1215,9 @@ static int rpmh_rsc_cpu_pm_callback(struct notifier_block *nfb,
  * @drv:     The controller.
  * @enable:  Boolean state to be set - true/false
  *
+ * Context: Called with local IRQs disabled and cache_lock held. The reverse
+ * lock order is safe because the driver lock is only tried here.
+ *
  * Return:
  * * 0			- success
  * * -EBUSY		- AMCs are busy
@@ -1222,6 +1225,8 @@ static int rpmh_rsc_cpu_pm_callback(struct notifier_block *nfb,
 int rpmh_rsc_mode_solver_set(struct rsc_drv *drv, bool enable)
 {
 	int ret = -EBUSY;
+
+	lockdep_assert_irqs_disabled();
 
 	if (spin_trylock(&drv->lock)) {
 		if (!enable || !rpmh_rsc_ctrlr_is_busy(drv)) {
@@ -1301,10 +1306,11 @@ int rpmh_rsc_switch_channel(struct rsc_drv *drv, int ch)
  */
 int rpmh_rsc_drv_enable(struct rsc_drv *drv, bool enable)
 {
+	unsigned long flags;
 	int ret = 0, ch;
 	u32 chn_en;
 
-	spin_lock(&drv->lock);
+	spin_lock_irqsave(&drv->lock, flags);
 
 	chn_en = readl_relaxed(drv->base + drv->regs[RSC_DRV_CHN_EN]);
 	if (chn_en == enable) {
@@ -1343,7 +1349,7 @@ int rpmh_rsc_drv_enable(struct rsc_drv *drv, bool enable)
 		writel_relaxed(enable, drv->base + drv->regs[RSC_DRV_CHN_EN]);
 	}
 exit:
-	spin_unlock(&drv->lock);
+	spin_unlock_irqrestore(&drv->lock, flags);
 	trace_rpmh_drv_enable(drv, enable, ret);
 	ipc_log_string(drv->ipc_log_ctx, "drv enable: %d ret: %d", enable, ret);
 	return ret;
