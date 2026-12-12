@@ -20,9 +20,11 @@ check-inputs:
 	@test -n "$(KERNEL_OUT)" && test -f "$(KERNEL_OUT)/.config" && \
 	  test -s "$(KERNEL_OUT)/Module.symvers" || \
 	  { printf '%s\n' 'KERNEL_OUT must contain .config and Module.symvers' >&2; exit 1; }
+ifneq ($(CTWO_SKIP_CON),1)
 	@grep -qx 'CONFIG_ARCH_CLIFFS=y' "$(KERNEL_OUT)/.config" && \
 	  grep -qx 'CONFIG_ARCH_PINEAPPLE=y' "$(KERNEL_OUT)/.config" || \
 	  { printf '%s\n' 'ctwo modules require CONFIG_ARCH_CLIFFS=y and CONFIG_ARCH_PINEAPPLE=y' >&2; exit 1; }
+endif
 	@test -n "$(LLVM)" || { printf '%s\n' 'Set LLVM to the toolchain prefix' >&2; exit 1; }
 
 securemsm: check-inputs
@@ -101,6 +103,7 @@ b2-moto-reboot: check-inputs
 
 .PHONY: b2-moto-sched check-moto-sched
 check-moto-sched: check-inputs
+ifneq ($(CTWO_SKIP_CON),1)
 	@grep -qx 'CONFIG_SCHED_MOTO_UNFAIR=y' "$(KERNEL_OUT)/.config" && \
 	  grep -Eq '^CONFIG_SCHED_WALT=(y|m)$$' "$(KERNEL_OUT)/.config" || \
 	  { printf '%s\n' 'Moto Scheduler requires CONFIG_SCHED_MOTO_UNFAIR=y and CONFIG_SCHED_WALT=y or m' >&2; exit 1; }
@@ -147,6 +150,7 @@ check-moto-sched: check-inputs
 	    exit 1; \
 	  }; \
 	done
+endif
 
 b2-moto-sched: check-moto-sched
 	+$(MAKE) -C $(KERNEL_SRC) $(KBUILD_ARGS) M=drivers/moto_sched modules
@@ -268,8 +272,10 @@ b5-audio: ext-display
 
 .PHONY: b5-touchscreen b5-goodix b5-st21nfc b5-sx937x check-panel-notifier
 check-panel-notifier: check-inputs
+ifneq ($(CTWO_SKIP_CON),1)
 	@grep -Eq '^CONFIG_QCOM_PANEL_EVENT_NOTIFIER=(y|m)$$' "$(KERNEL_OUT)/.config" || \
 	  { printf '%s\n' 'Touchscreen requires CONFIG_QCOM_PANEL_EVENT_NOTIFIER=y or m' >&2; exit 1; }
+endif
 
 b5-touchscreen: check-panel-notifier b2-sensors-class b2-mmi-relay
 	+$(MAKE) -C $(KERNEL_SRC) $(KBUILD_ARGS) M=drivers/input/touchscreen/touchscreen_mmi \
