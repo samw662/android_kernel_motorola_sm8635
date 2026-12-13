@@ -400,9 +400,25 @@ static u8 moto_mutex_rank(struct moto_mutex_task *entry)
 	return rank;
 }
 
+static bool moto_mutex_policy_current(void)
+{
+	int mask = get_moto_sched_enabled();
+
+	/* A published mask change invalidates the entire previous graph. */
+	return (mask & MOTO_SCHED_LOCK_MASK) && mask == smp_load_acquire(&donor_mask);
+}
+
+/* Called under donation_lock with no refresh applying a rank to this task. */
+static bool moto_refresh_obsolete(struct moto_task_struct *mts)
+{
+	return !refresh_paused && moto_mutex_policy_current() &&
+		mts->mutex_mvp_pending == READ_ONCE(mts->mutex_mvp_prio);
+}
+
 static void moto_publish_rank(struct moto_mutex_task *entry)
 {
 	struct moto_task_struct *mts = get_moto_task_struct(entry->task);
+	struct moto_mutex_task *carrier = entry;
 	u8 rank;
 
 #ifdef CONFIG_MOTO_RWSEM_INHERIT
@@ -415,18 +431,32 @@ static void moto_publish_rank(struct moto_mutex_task *entry)
 	peer = moto_mutex_task_lookup(entry->task,
 				      type == DONATION_MUTEX ? DONATION_RWSEM : DONATION_MUTEX,
 				      false);
-	if (peer)
+	if (peer) {
 		rank = max(rank, peer->rank);
+		if (peer->refreshing || !list_empty(&peer->refresh))
+			carrier = peer;
+	}
 #else
 	rank = moto_mutex_rank(entry);
 #endif
 	if (mts->mutex_mvp_pending == rank)
 		return;
 	WRITE_ONCE(mts->mutex_mvp_pending, rank);
-	entry->generation++;
-	if (list_empty(&entry->refresh) && !entry->refreshing) {
-		refcount_inc(&entry->refs);
-		list_add_tail(&entry->refresh, &refresh_tasks);
+	carrier->generation++;
+	if (carrier->refreshing)
+		return;
+
+	if (moto_refresh_obsolete(mts)) {
+		if (!list_empty(&carrier->refresh)) {
+			list_del_init(&carrier->refresh);
+			moto_mutex_task_put(carrier);
+			/* The caller still owns pruning in its own domain. */
+			if (carrier != entry)
+				moto_mutex_task_prune(carrier);
+		}
+	} else if (list_empty(&carrier->refresh)) {
+		refcount_inc(&carrier->refs);
+		list_add_tail(&carrier->refresh, &refresh_tasks);
 	}
 }
 
@@ -454,14 +484,6 @@ static void moto_mutex_update(struct moto_mutex_updates *updates,
 		moto_publish_rank(updates->tasks[i]);
 }
 
-static bool moto_mutex_policy_current(void)
-{
-	int mask = get_moto_sched_enabled();
-
-	/* A published mask change invalidates the entire previous graph. */
-	return (mask & MOTO_SCHED_LOCK_MASK) && mask == smp_load_acquire(&donor_mask);
-}
-
 int moto_mutex_mvp_prio(struct task_struct *task)
 {
 	if (!moto_mutex_policy_current())
@@ -475,10 +497,16 @@ static void moto_mutex_refresh(struct moto_mutex_task *entry)
 	struct task_struct *task = entry->task;
 	struct moto_task_struct *mts = get_moto_task_struct(task);
 	struct rq_flags flags;
-	struct rq *rq = task_rq_lock(task, &flags);
+	struct rq *rq;
 	u8 rank = moto_mutex_policy_current() ? READ_ONCE(mts->mutex_mvp_pending) : 0;
 
+	/* One worker applies ranks; teardown drains it before clearing ranks. */
+	if (rank == READ_ONCE(mts->mutex_mvp_prio))
+		return;
+
 	/* The task may have migrated or received a newer rank since it was queued. */
+	rq = task_rq_lock(task, &flags);
+	rank = moto_mutex_policy_current() ? READ_ONCE(mts->mutex_mvp_pending) : 0;
 	if (rank != mts->mutex_mvp_prio)
 		walt_refresh_inherited_mvp(rq, task, &mts->mutex_mvp_prio, rank);
 	task_rq_unlock(rq, task, &flags);
@@ -511,7 +539,8 @@ static void moto_mutex_refresh_work(struct work_struct *work)
 
 		raw_spin_lock_irqsave(&donation_lock, flags);
 		entry->refreshing = false;
-		retry = generation != entry->generation;
+		retry = generation != entry->generation &&
+			!moto_refresh_obsolete(get_moto_task_struct(entry->task));
 		if (retry)
 			list_add_tail(&entry->refresh, &refresh_tasks);
 		else
@@ -538,7 +567,8 @@ void moto_mutex_kick(void *unused, struct task_struct *task)
 	unsigned long flags;
 	bool queue = false;
 
-	if (!moto_mutex_policy_current())
+	/* Publishers kick after enqueue; the worker handles its own retries. */
+	if (list_empty(&refresh_tasks) || !moto_mutex_policy_current())
 		return;
 
 	raw_spin_lock_irqsave(&donation_lock, flags);
