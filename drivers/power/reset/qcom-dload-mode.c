@@ -56,50 +56,64 @@ struct qcom_dload {
 static bool enable_dump =
 	IS_ENABLED(CONFIG_POWER_RESET_QCOM_DOWNLOAD_MODE_DEFAULT);
 static enum qcom_download_mode current_download_mode = QCOM_DOWNLOAD_NODUMP;
-static enum qcom_download_mode dump_mode = QCOM_DOWNLOAD_FULLDUMP;
+static enum qcom_download_mode requested_mode = QCOM_DOWNLOAD_NODUMP;
+static char dump_mode_name[8];
+
+module_param_string(name, dump_mode_name, sizeof(dump_mode_name), 0644);
+
+static int parse_dump_mode(const char *name, enum qcom_download_mode *mode)
+{
+	if (sysfs_streq(name, "full"))
+		*mode = QCOM_DOWNLOAD_FULLDUMP;
+	else if (sysfs_streq(name, "mini"))
+		*mode = QCOM_DOWNLOAD_MINIDUMP;
+	else if (sysfs_streq(name, "both"))
+		*mode = QCOM_DOWNLOAD_BOTHDUMP;
+	else
+		return -EINVAL;
+
+	return 0;
+}
 
 static int set_download_mode(enum qcom_download_mode mode)
 {
 	if ((mode & QCOM_DOWNLOAD_MINIDUMP) && !msm_minidump_enabled()) {
-		mode &= ~QCOM_DOWNLOAD_MINIDUMP;
 		pr_warn("Minidump not enabled.\n");
-		if (!mode)
-			return -ENODEV;
+		current_download_mode = QCOM_DOWNLOAD_NODUMP;
+		qcom_scm_set_download_mode(QCOM_DOWNLOAD_NODUMP, 0);
+		return -ENODEV;
 	}
 	current_download_mode = mode;
 	qcom_scm_set_download_mode(mode, 0);
 	return 0;
 }
 
-static int set_dump_mode(enum qcom_download_mode mode)
+/* Read back in process context only. Panic uses the saved request. */
+static int verify_download_mode(enum qcom_download_mode expected)
 {
-	int ret = 0, temp;
+	unsigned int actual;
+	int ret;
 
-	if (enable_dump) {
-		ret = set_download_mode(mode);
-		if (likely(!ret))
-			dump_mode = qcom_scm_get_download_mode(&temp, 0) ? dump_mode : temp;
-	} else
-		dump_mode = mode;
+	ret = qcom_scm_get_download_mode(&actual, 0);
+	if (ret)
+		return ret;
+	if (actual != expected) {
+		pr_err("Dload mode readback 0x%x, expected 0x%x\n", actual, expected);
+		return -EIO;
+	}
 
-	if (dump_mode != mode)
-		pr_err("Requested dload mode is not set\n");
-
-	return ret;
+	return 0;
 }
 
 int get_dump_mode(void)
 {
-	return dump_mode;
+	return READ_ONCE(requested_mode);
 }
 EXPORT_SYMBOL(get_dump_mode);
 
-static void msm_enable_dump_mode(bool enable)
+static int msm_enable_dump_mode(bool enable)
 {
-	if (enable)
-		set_download_mode(dump_mode);
-	else
-		set_download_mode(QCOM_DOWNLOAD_NODUMP);
+	return set_download_mode(enable ? get_dump_mode() : QCOM_DOWNLOAD_NODUMP);
 }
 
 static void set_download_dest(struct qcom_dload *poweroff,
@@ -126,11 +140,11 @@ static int param_set_download_mode(const char *val,
 	if (ret)
 		return ret;
 
-	msm_enable_dump_mode(enable_dump);
+	ret = msm_enable_dump_mode(enable_dump);
 	if (!enable_dump)
 		qcom_scm_disable_sdi();
 
-	return 0;
+	return ret;
 }
 module_param_call(download_mode, param_set_download_mode, param_get_int,
 			&enable_dump, 0644);
@@ -220,9 +234,20 @@ static ssize_t dload_mode_show(struct kobject *kobj,
 			       struct attribute *this,
 			       char *buf)
 {
+	unsigned int selected;
 	const char *mode;
+	int ret = 0;
 
-	switch ((unsigned int)dump_mode) {
+	kernel_param_lock(THIS_MODULE);
+	if (enable_dump)
+		ret = qcom_scm_get_download_mode(&selected, 0);
+	else
+		selected = get_dump_mode();
+	kernel_param_unlock(THIS_MODULE);
+	if (ret)
+		return ret;
+
+	switch (selected) {
 	case QCOM_DOWNLOAD_FULLDUMP:
 		mode = "full";
 		break;
@@ -243,20 +268,22 @@ static ssize_t dload_mode_store(struct kobject *kobj,
 				const char *buf, size_t count)
 {
 	enum qcom_download_mode mode;
+	int ret;
 
-	if (sysfs_streq(buf, "full"))
-		mode = QCOM_DOWNLOAD_FULLDUMP;
-	else if (sysfs_streq(buf, "mini"))
-		mode = QCOM_DOWNLOAD_MINIDUMP;
-	else if (sysfs_streq(buf, "both"))
-		mode = QCOM_DOWNLOAD_BOTHDUMP;
-	else {
-		pr_err("Invalid dump mode request...\n");
-		pr_err("Supported dumps: 'full', 'mini', or 'both'\n");
-		return -EINVAL;
+	ret = parse_dump_mode(buf, &mode);
+	if (ret)
+		return ret;
+
+	kernel_param_lock(THIS_MODULE);
+	WRITE_ONCE(requested_mode, mode);
+	if (enable_dump) {
+		ret = set_download_mode(mode);
+		if (!ret)
+			ret = verify_download_mode(mode);
 	}
+	kernel_param_unlock(THIS_MODULE);
 
-	return set_dump_mode(mode) ? : count;
+	return ret ?: count;
 }
 static struct reset_attribute attr_dload_mode = __ATTR_RW(dload_mode);
 
@@ -427,7 +454,8 @@ static void __iomem *map_prop_mem(const char *propname)
 static int qcom_dload_probe(struct platform_device *pdev)
 {
 	struct qcom_dload *poweroff;
-	int ret, temp;
+	enum qcom_download_mode mode = QCOM_DOWNLOAD_NODUMP;
+	int ret;
 
 	poweroff = devm_kzalloc(&pdev->dev, sizeof(*poweroff), GFP_KERNEL);
 	if (!poweroff)
@@ -442,20 +470,32 @@ static int qcom_dload_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	kernel_param_lock(THIS_MODULE);
 	ret = sysfs_create_group(&poweroff->kobj, &qcom_dload_attr_group);
 	if (ret) {
 		pr_err("%s: Error in creation sysfs_create_group\n", __func__);
+		kernel_param_unlock(THIS_MODULE);
 		kobject_del(&poweroff->kobj);
 		return ret;
 	}
 
 	poweroff->dload_dest_addr = map_prop_mem("qcom,msm-imem-dload-type");
-	msm_enable_dump_mode(enable_dump);
-	dump_mode = qcom_scm_get_download_mode(&temp, 0) ? dump_mode : temp;
-	pr_info("%s: Current dump mode: 0x%x\n", __func__, dump_mode);
 
+	if (parse_dump_mode(dump_mode_name, &mode) && dump_mode_name[0])
+		dev_warn(&pdev->dev, "Invalid dump mode '%s'\n", dump_mode_name);
+	WRITE_ONCE(requested_mode, mode);
+	if (!enable_dump)
+		mode = QCOM_DOWNLOAD_NODUMP;
+	ret = set_download_mode(mode);
+	if (!ret)
+		ret = verify_download_mode(mode);
+	if (ret)
+		dev_err(&pdev->dev, "Unable to confirm dump mode 0x%x: %d\n", mode, ret);
+	else
+		dev_info(&pdev->dev, "Current dump mode: 0x%x\n", mode);
 	if (!enable_dump)
 		qcom_scm_disable_sdi();
+	kernel_param_unlock(THIS_MODULE);
 
 	poweroff->panic_nb.notifier_call = qcom_dload_panic;
 	poweroff->panic_nb.priority = INT_MAX;
