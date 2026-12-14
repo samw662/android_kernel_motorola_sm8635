@@ -28,63 +28,29 @@
 
 #define PMO_INVALID_MC_ADDR_COUNT (-1)
 
-static void pmo_core_fill_mc_list(struct pmo_vdev_priv_obj **vdev_ctx,
-	struct pmo_mc_addr_list_params *ip)
-{
-	struct pmo_mc_addr_list *op_list;
-	int i, j = 0;
-	static const uint8_t ipv6_rs[] = {
-		0x33, 0x33, 0x00, 0x00, 0x00, 0x02};
-	struct pmo_vdev_priv_obj *temp_ctx;
-	uint8_t addr_fp;
-
-	temp_ctx = *vdev_ctx;
-	addr_fp = temp_ctx->addr_filter_pattern;
-	op_list = &temp_ctx->vdev_mc_list_req;
-
-	qdf_spin_lock_bh(&temp_ctx->pmo_vdev_lock);
-	op_list->mc_cnt = ip->count;
-	qdf_spin_unlock_bh(&temp_ctx->pmo_vdev_lock);
-
-	for (i = 0; i < ip->count; i++) {
-		/*
-		 * Skip following addresses:
-		 * 1)IPv6 router solicitation address
-		 * 2)Any other address pattern if its set during
-		 *  RXFILTER REMOVE driver command based on
-		 *  addr_filter_pattern
-		 */
-		if ((!qdf_mem_cmp(ip->mc_addr[i].bytes, ipv6_rs,
-			QDF_MAC_ADDR_SIZE)) ||
-		   (addr_fp &&
-		   (!qdf_mem_cmp(ip->mc_addr[i].bytes, &addr_fp, 1)))) {
-			pmo_debug("MC/BC filtering Skip addr "QDF_MAC_ADDR_FMT,
-				QDF_MAC_ADDR_REF(ip->mc_addr[i].bytes));
-			qdf_spin_lock_bh(&temp_ctx->pmo_vdev_lock);
-			op_list->mc_cnt--;
-			qdf_spin_unlock_bh(&temp_ctx->pmo_vdev_lock);
-			continue;
-		}
-		qdf_spin_lock_bh(&temp_ctx->pmo_vdev_lock);
-		qdf_mem_zero(&op_list->mc_addr[j].bytes,
-			     QDF_MAC_ADDR_SIZE);
-		qdf_mem_copy(&op_list->mc_addr[j].bytes,
-			     ip->mc_addr[i].bytes, QDF_MAC_ADDR_SIZE);
-		qdf_spin_unlock_bh(&temp_ctx->pmo_vdev_lock);
-		pmo_debug("Index = %d, mac["QDF_MAC_ADDR_FMT"]", j,
-			  QDF_MAC_ADDR_REF(op_list->mc_addr[j].bytes));
-		j++;
-	}
-}
-
 static QDF_STATUS pmo_core_cache_mc_addr_list_in_vdev_priv(
-		struct pmo_mc_addr_list_params *mc_list_config,
+		struct pmo_mc_addr_list_params *req,
 		struct wlan_objmgr_vdev *vdev)
 {
-	struct pmo_vdev_priv_obj *vdev_ctx;
+	static const u8 ipv6_rs[] = { 0x33, 0x33, 0x00, 0x00, 0x00, 0x02 };
+	struct pmo_vdev_priv_obj *ctx = pmo_vdev_get_priv(vdev);
+	struct pmo_mc_addr_list *list = &ctx->vdev_mc_list_req;
+	int i;
 
-	vdev_ctx = pmo_vdev_get_priv(vdev);
-	pmo_core_fill_mc_list(&vdev_ctx, mc_list_config);
+	if (req->count < 0 || req->count > PMO_MAX_MC_ADDR_LIST)
+		return QDF_STATUS_E_INVAL;
+
+	qdf_spin_lock_bh(&ctx->pmo_vdev_lock);
+	list->mc_cnt = 0;
+	for (i = 0; i < req->count; i++) {
+		const u8 *addr = req->mc_addr[i].bytes;
+
+		if (!qdf_mem_cmp(addr, ipv6_rs, sizeof(ipv6_rs)) ||
+		    (ctx->addr_filter_pattern && addr[0] == ctx->addr_filter_pattern))
+			continue;
+		list->mc_addr[list->mc_cnt++] = req->mc_addr[i];
+	}
+	qdf_spin_unlock_bh(&ctx->pmo_vdev_lock);
 
 	return QDF_STATUS_SUCCESS;
 }
@@ -144,35 +110,45 @@ exit_with_status:
 QDF_STATUS pmo_core_set_mc_filter_req(struct wlan_objmgr_vdev *vdev,
 	struct pmo_mc_addr_list *mc_list)
 {
+	QDF_STATUS result = QDF_STATUS_SUCCESS;
+	QDF_STATUS status;
 	int i;
 
+	mc_list->is_filter_applied = false;
 	if (pmo_tgt_get_multiple_mc_filter_support(vdev)) {
-		pmo_debug("FW supports multiple mcast filter");
-		pmo_tgt_set_multiple_mc_filter_req(vdev, mc_list);
-	} else {
-		pmo_debug("FW does not support multiple mcast filter");
-		for (i = 0; i < mc_list->mc_cnt; i++)
-			pmo_tgt_set_mc_filter_req(vdev, mc_list->mc_addr[i]);
+		status = pmo_tgt_set_multiple_mc_filter_req(vdev, mc_list);
+		mc_list->is_filter_applied = QDF_IS_STATUS_SUCCESS(status);
+		return status;
 	}
 
-	return QDF_STATUS_SUCCESS;
+	for (i = 0; i < mc_list->mc_cnt; i++) {
+		status = pmo_tgt_set_mc_filter_req(vdev, mc_list->mc_addr[i]);
+		if (QDF_IS_STATUS_SUCCESS(status))
+			mc_list->is_filter_applied = true;
+		else
+			result = status;
+	}
+
+	return result;
 }
 
 QDF_STATUS pmo_core_clear_mc_filter_req(struct wlan_objmgr_vdev *vdev,
 	struct pmo_mc_addr_list *mc_list)
 {
+	QDF_STATUS result = QDF_STATUS_SUCCESS;
+	QDF_STATUS status;
 	int i;
 
-	if (pmo_tgt_get_multiple_mc_filter_support(vdev)) {
-		pmo_debug("FW supports multiple mcast filter");
-		pmo_tgt_clear_multiple_mc_filter_req(vdev, mc_list);
-	} else {
-		pmo_debug("FW does not support multiple mcast filter");
-		for (i = 0; i < mc_list->mc_cnt; i++)
-			pmo_tgt_clear_mc_filter_req(vdev, mc_list->mc_addr[i]);
+	if (pmo_tgt_get_multiple_mc_filter_support(vdev))
+		return pmo_tgt_clear_multiple_mc_filter_req(vdev, mc_list);
+
+	for (i = 0; i < mc_list->mc_cnt; i++) {
+		status = pmo_tgt_clear_mc_filter_req(vdev, mc_list->mc_addr[i]);
+		if (QDF_IS_STATUS_ERROR(status))
+			result = status;
 	}
 
-	return QDF_STATUS_SUCCESS;
+	return result;
 }
 
 static QDF_STATUS pmo_core_do_enable_mc_addr_list(struct wlan_objmgr_vdev *vdev,
@@ -184,8 +160,7 @@ static QDF_STATUS pmo_core_do_enable_mc_addr_list(struct wlan_objmgr_vdev *vdev,
 	qdf_spin_lock_bh(&vdev_ctx->pmo_vdev_lock);
 	if (!vdev_ctx->vdev_mc_list_req.mc_cnt) {
 		qdf_spin_unlock_bh(&vdev_ctx->pmo_vdev_lock);
-		pmo_err("mc_cnt is zero so skip to add mc list");
-		status = QDF_STATUS_E_INVAL;
+		status = QDF_STATUS_SUCCESS;
 		goto out;
 	}
 	qdf_mem_copy(op_mc_list_req, &vdev_ctx->vdev_mc_list_req,
@@ -193,15 +168,15 @@ static QDF_STATUS pmo_core_do_enable_mc_addr_list(struct wlan_objmgr_vdev *vdev,
 	qdf_spin_unlock_bh(&vdev_ctx->pmo_vdev_lock);
 
 	status = pmo_core_set_mc_filter_req(vdev, op_mc_list_req);
-	if (status != QDF_STATUS_SUCCESS) {
-		pmo_err("cannot apply mc filter request");
-		status = QDF_STATUS_E_INVAL;
-		goto out;
-	}
+	if (QDF_IS_STATUS_ERROR(status))
+		pmo_err("cannot apply all multicast filters");
 
-	qdf_spin_lock_bh(&vdev_ctx->pmo_vdev_lock);
-	vdev_ctx->vdev_mc_list_req.is_filter_applied = true;
-	qdf_spin_unlock_bh(&vdev_ctx->pmo_vdev_lock);
+	/* A partial submission still needs a clear before replacing the list. */
+	if (op_mc_list_req->is_filter_applied) {
+		qdf_spin_lock_bh(&vdev_ctx->pmo_vdev_lock);
+		vdev_ctx->vdev_mc_list_req.is_filter_applied = true;
+		qdf_spin_unlock_bh(&vdev_ctx->pmo_vdev_lock);
+	}
 out:
 
 	return status;
@@ -219,7 +194,7 @@ static QDF_STATUS pmo_core_do_disable_mc_addr_list(
 	if (!vdev_ctx->vdev_mc_list_req.is_filter_applied) {
 		qdf_spin_unlock_bh(&vdev_ctx->pmo_vdev_lock);
 		pmo_debug("mc filter is not applied in fwr");
-		status = QDF_STATUS_E_INVAL;
+		status = QDF_STATUS_SUCCESS;
 		goto out;
 	}
 	qdf_mem_copy(op_mc_list_req, &vdev_ctx->vdev_mc_list_req,
@@ -228,8 +203,7 @@ static QDF_STATUS pmo_core_do_disable_mc_addr_list(
 
 	status = pmo_core_clear_mc_filter_req(vdev, op_mc_list_req);
 	if (status != QDF_STATUS_SUCCESS) {
-		pmo_debug("cannot apply mc filter request");
-		status = QDF_STATUS_E_INVAL;
+		pmo_debug("cannot clear mc filter request");
 		goto out;
 	}
 
@@ -393,53 +367,55 @@ out:
 	return status;
 }
 
+/* HDD serializes reset, cache and firmware submissions for this vdev. */
+QDF_STATUS pmo_core_reset_mc_addr_list(struct wlan_objmgr_vdev *vdev)
+{
+	struct pmo_vdev_priv_obj *ctx = pmo_vdev_get_priv(vdev);
+	struct pmo_mc_addr_list req;
+	QDF_STATUS status;
+
+	if (!ctx)
+		return QDF_STATUS_E_NULL_VALUE;
+
+	qdf_spin_lock_bh(&ctx->pmo_vdev_lock);
+	if (!ctx->vdev_mc_list_req.is_filter_applied) {
+		if (ctx->vdev_mc_list_req.mc_cnt)
+			qdf_mem_zero(&ctx->vdev_mc_list_req, sizeof(ctx->vdev_mc_list_req));
+		qdf_spin_unlock_bh(&ctx->pmo_vdev_lock);
+		return QDF_STATUS_SUCCESS;
+	}
+	req = ctx->vdev_mc_list_req;
+	qdf_spin_unlock_bh(&ctx->pmo_vdev_lock);
+
+	status = pmo_core_clear_mc_filter_req(vdev, &req);
+	if (QDF_IS_STATUS_ERROR(status))
+		return status;
+
+	return pmo_core_flush_mc_addr_list_from_vdev_priv(vdev);
+}
+
 static QDF_STATUS pmo_core_handle_enable_mc_list_trigger(
 			struct wlan_objmgr_vdev *vdev,
 			enum pmo_offload_trigger trigger)
 {
 	struct pmo_vdev_priv_obj *vdev_ctx;
-	QDF_STATUS status = QDF_STATUS_SUCCESS;
-	struct pmo_mc_addr_list *op_mc_list_req;
+	struct pmo_mc_addr_list req;
 
 	vdev_ctx = pmo_vdev_get_priv(vdev);
-
-	op_mc_list_req = qdf_mem_malloc(sizeof(*op_mc_list_req));
-	if (!op_mc_list_req) {
-		status = QDF_STATUS_E_NOMEM;
-		goto exit_with_status;
-	}
-
 	switch (trigger) {
 	case pmo_mc_list_change_notify:
-		if (!vdev_ctx->pmo_psoc_ctx->psoc_cfg.active_mode_offload) {
-			pmo_debug("active offload is disabled, skip in mode %d",
-				  trigger);
-			goto free_req;
-		}
-		status = pmo_core_do_enable_mc_addr_list(vdev, vdev_ctx,
-							 op_mc_list_req);
+		if (!vdev_ctx->pmo_psoc_ctx->psoc_cfg.active_mode_offload)
+			return QDF_STATUS_SUCCESS;
 		break;
 	case pmo_apps_suspend:
-		if (vdev_ctx->pmo_psoc_ctx->psoc_cfg.active_mode_offload) {
-			pmo_debug("active offload is enabled, skip in mode %d",
-				  trigger);
-			goto free_req;
-		}
-		status = pmo_core_do_enable_mc_addr_list(vdev, vdev_ctx,
-							 op_mc_list_req);
+		if (vdev_ctx->pmo_psoc_ctx->psoc_cfg.active_mode_offload)
+			return QDF_STATUS_SUCCESS;
 		break;
 	default:
-		status = QDF_STATUS_E_INVAL;
 		pmo_err("invalid pmo trigger for enable mc list");
-		break;
+		return QDF_STATUS_E_INVAL;
 	}
-
-free_req:
-	qdf_mem_free(op_mc_list_req);
-
-exit_with_status:
-
-	return status;
+	return pmo_core_do_enable_mc_addr_list(vdev, vdev_ctx, &req);
 }
 
 QDF_STATUS pmo_core_enable_mc_addr_filtering_in_fwr(
@@ -485,52 +461,24 @@ exit_with_status:
 }
 
 static QDF_STATUS pmo_core_handle_disable_mc_list_trigger(
-			struct wlan_objmgr_vdev *vdev,
-			enum pmo_offload_trigger trigger)
+		struct wlan_objmgr_vdev *vdev, enum pmo_offload_trigger trigger)
 {
-	QDF_STATUS status = QDF_STATUS_SUCCESS;
-	struct pmo_vdev_priv_obj *vdev_ctx;
-	struct pmo_mc_addr_list *op_mc_list_req;
-
-	vdev_ctx = pmo_vdev_get_priv(vdev);
-
-	op_mc_list_req = qdf_mem_malloc(sizeof(*op_mc_list_req));
-	if (!op_mc_list_req) {
-		status = QDF_STATUS_E_NOMEM;
-		goto out;
-	}
+	struct pmo_vdev_priv_obj *ctx = pmo_vdev_get_priv(vdev);
+	struct pmo_mc_addr_list req;
 
 	switch (trigger) {
+	case pmo_apps_resume:
+		if (ctx->pmo_psoc_ctx->psoc_cfg.active_mode_offload)
+			return QDF_STATUS_SUCCESS;
+		break;
 	case pmo_peer_disconnect:
 	case pmo_mc_list_change_notify:
-		if (!vdev_ctx->pmo_psoc_ctx->psoc_cfg.active_mode_offload) {
-			pmo_debug("active offload is disabled, skip in mode %d",
-				  trigger);
-			goto free_req;
-		}
-		status = pmo_core_do_disable_mc_addr_list(vdev, vdev_ctx,
-							  op_mc_list_req);
-		break;
-	case pmo_apps_resume:
-		if (vdev_ctx->pmo_psoc_ctx->psoc_cfg.active_mode_offload) {
-			pmo_debug("active offload is enabled, skip in mode %d",
-				  trigger);
-			goto free_req;
-		}
-		status = pmo_core_do_disable_mc_addr_list(vdev, vdev_ctx,
-							  op_mc_list_req);
 		break;
 	default:
-		status = QDF_STATUS_E_INVAL;
 		pmo_err("invalid pmo trigger for disable mc list");
-		break;
+		return QDF_STATUS_E_INVAL;
 	}
-
-free_req:
-	qdf_mem_free(op_mc_list_req);
-
-out:
-	return status;
+	return pmo_core_do_disable_mc_addr_list(vdev, ctx, &req);
 }
 
 QDF_STATUS pmo_core_disable_mc_addr_filtering_in_fwr(

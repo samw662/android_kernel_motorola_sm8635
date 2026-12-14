@@ -257,44 +257,6 @@ void hdd_disable_host_offloads(struct hdd_adapter *adapter,
 int hdd_set_grat_arp_keepalive(struct hdd_adapter *adapter);
 
 /**
- * hdd_enable_mc_addr_filtering() - enable MC address list in FW
- * @adapter: adapter whose MC list is being set
- * @trigger: trigger reason for request
- *
- * Return: nothing
- */
-void hdd_enable_mc_addr_filtering(struct hdd_adapter *adapter,
-				  enum pmo_offload_trigger trigger);
-
-/**
- * hdd_disable_mc_addr_filtering() - disable MC address list in FW
- * @adapter: adapter whose MC list is being set
- * @trigger: trigger reason for request
- *
- * Return: nothing
- */
-void hdd_disable_mc_addr_filtering(struct hdd_adapter *adapter,
-				   enum pmo_offload_trigger trigger);
-
-/**
- * hdd_cache_mc_addr_list() - API to cache MC address list
- * @mc_list_config: set of mc address list configurations
- *
- * Return: 0 on success else error code
- */
-int hdd_cache_mc_addr_list(struct pmo_mc_addr_list_params *mc_list_config);
-
-/**
- * hdd_disable_and_flush_mc_addr_list() - API to Disable & Flush cached MC list
- * @adapter: adapter whose MC list is being set
- * @trigger: trigger reason for request
- *
- * Return: nothing
- */
-void hdd_disable_and_flush_mc_addr_list(struct hdd_adapter *adapter,
-					enum pmo_offload_trigger trigger);
-
-/**
  * wlan_hdd_cfg80211_update_replay_counter_cb() - replay counter callback
  * @cb_ctx: Callback context as void* as PMO do not about HDD adapter type
  * @gtk_rsp_param: Pointer to gtk offload response parameter

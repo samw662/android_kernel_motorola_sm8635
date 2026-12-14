@@ -1634,6 +1634,7 @@ hdd_cm_connect_success_pre_user_update(struct wlan_objmgr_vdev *vdev,
 	hdd_cm_rec_connect_info(rsp);
 
 	hdd_cm_save_connect_info(link_info, rsp);
+	hdd_mc_reconnect(adapter, vdev);
 	if (adapter->device_mode == QDF_STA_MODE &&
 	    hdd_adapter_is_ml_adapter(adapter)) {
 		/* Save connection info in assoc link adapter as well */

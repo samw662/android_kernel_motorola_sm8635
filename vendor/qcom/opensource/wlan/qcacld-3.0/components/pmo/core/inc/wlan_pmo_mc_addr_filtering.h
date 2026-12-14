@@ -48,6 +48,8 @@ QDF_STATUS pmo_core_set_mc_filter_req(struct wlan_objmgr_vdev *vdev,
 QDF_STATUS pmo_core_clear_mc_filter_req(struct wlan_objmgr_vdev *vdev,
 	struct pmo_mc_addr_list *mc_list);
 
+QDF_STATUS pmo_core_reset_mc_addr_list(struct wlan_objmgr_vdev *vdev);
+
 /**
  * pmo_core_cache_mc_addr_list(): API to cache mc addr list in pmo vdev priv obj
  * @mc_list_config: Multicast list configuration

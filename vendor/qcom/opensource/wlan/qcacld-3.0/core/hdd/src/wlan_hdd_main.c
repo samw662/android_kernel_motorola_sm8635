@@ -6066,6 +6066,7 @@ hdd_adapter_update_links_on_link_switch(struct wlan_hdd_link_info *cur_link_info
 	adapter->curr_link_info_map[new_link_idx] = cur_old_pos;
 	adapter->curr_link_info_map[cur_link_idx] = cur_new_pos;
 
+	qdf_spin_lock_bh(&adapter->mc_list_lock);
 	/* Move VDEV from current link info to new link info */
 	qdf_atomic_clear_bit(cur_link_idx, &adapter->active_links);
 	qdf_spin_lock_bh(&cur_link_info->vdev_lock);
@@ -6088,6 +6089,7 @@ hdd_adapter_update_links_on_link_switch(struct wlan_hdd_link_info *cur_link_info
 	/* Update VDEV-OSIF priv pointer to new link info */
 	vdev_priv = wlan_vdev_get_ospriv(new_link_info->vdev);
 	vdev_priv->legacy_osif_priv = new_link_info;
+	qdf_spin_unlock_bh(&adapter->mc_list_lock);
 
 	return QDF_STATUS_SUCCESS;
 }
@@ -6402,154 +6404,464 @@ void wlan_hdd_release_intf_addr(struct hdd_context *hdd_ctx,
 			  QDF_MAC_ADDR_REF(releaseAddr));
 }
 
-/**
- * hdd_set_derived_multicast_list(): Add derived peer multicast address list in
- *                                   multicast list request to the FW
- * @psoc: Pointer to psoc
- * @adapter: Pointer to hdd adapter
- * @mc_list_request: Multicast list request to the FW
- * @mc_count: number of multicast addresses received from the kernel
- *
- * Return: None
- */
-static void
-hdd_set_derived_multicast_list(struct wlan_objmgr_psoc *psoc,
-			       struct hdd_adapter *adapter,
-			       struct pmo_mc_addr_list_params *mc_list_request,
-			       int *mc_count)
+/* Never poll a healthy interface. Allow two deferred attempts per update. */
+#define HDD_MC_RETRIES 2
+#define HDD_MC_RETRY_MS 50
+
+static bool hdd_mc_is_primary(struct hdd_adapter *adapter,
+			      struct hdd_mc_pending *pending)
 {
-	uint8_t i = 0, j = 0, list_count = *mc_count;
-	struct qdf_mac_addr *peer_mc_addr_list = NULL;
-	uint8_t  driver_mc_cnt = 0;
-	uint32_t max_ndp_sessions = 0;
-
-	cfg_nan_get_ndp_max_sessions(psoc, &max_ndp_sessions);
-
-	ucfg_nan_get_peer_mc_list(adapter->deflink->vdev, &peer_mc_addr_list);
-
-	for (j = 0; j < max_ndp_sessions; j++) {
-		for (i = 0; i < list_count; i++) {
-			if (qdf_is_macaddr_zero(&peer_mc_addr_list[j]) ||
-			    qdf_is_macaddr_equal(&mc_list_request->mc_addr[i],
-						 &peer_mc_addr_list[j]))
-				break;
-		}
-		if (i == list_count &&
-		    (list_count + driver_mc_cnt < PMO_MAX_MC_ADDR_LIST)) {
-			qdf_mem_copy(
-			   &(mc_list_request->mc_addr[list_count +
-						driver_mc_cnt].bytes),
-			   peer_mc_addr_list[j].bytes, ETH_ALEN);
-			hdd_debug("mlist[%d] = " QDF_MAC_ADDR_FMT,
-				  list_count + driver_mc_cnt,
-				  QDF_MAC_ADDR_REF(
-					mc_list_request->mc_addr[list_count +
-					driver_mc_cnt].bytes));
-			driver_mc_cnt++;
-		}
-	}
-	*mc_count += driver_mc_cnt;
+	return adapter->deflink->vdev_id == wlan_vdev_get_id(pending->vdev);
 }
 
-/**
- * __hdd_set_multicast_list() - set the multicast address list
- * @dev: Pointer to the WLAN device.
- *
- * This function sets the multicast address list.
- *
- * Return: None
- */
+static void hdd_mc_release(struct hdd_mc_pending *pending)
+{
+	hdd_objmgr_put_vdev_by_user(pending->vdev, WLAN_OSIF_ID);
+	memset(pending, 0, sizeof(*pending));
+}
+
+/* mc_list_lock serializes ownership of each slot and its vdev reference. */
+static struct hdd_mc_pending *
+hdd_mc_find(struct hdd_adapter *adapter, struct wlan_objmgr_vdev *vdev,
+	    bool create)
+{
+	struct hdd_mc_pending *free_slot = NULL;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(adapter->mc_pending); i++) {
+		struct hdd_mc_pending *pending = &adapter->mc_pending[i];
+
+		if (pending->vdev == vdev)
+			return pending;
+		if (!pending->vdev && !free_slot)
+			free_slot = pending;
+	}
+
+	if (!create || !free_slot ||
+	    QDF_IS_STATUS_ERROR(wlan_objmgr_vdev_try_get_ref(vdev, WLAN_OSIF_ID)))
+		return NULL;
+
+	free_slot->vdev = vdev;
+	return free_slot;
+}
+
+static bool hdd_mc_retry_ready(struct hdd_adapter *adapter,
+			       struct hdd_mc_pending *pending)
+{
+	return pending->retries_left &&
+	       (pending->clear || (pending->refresh &&
+				   hdd_mc_is_primary(adapter, pending)));
+}
+
+static void hdd_mc_schedule(struct hdd_adapter *adapter)
+{
+	int i;
+
+	if (!adapter->mc_paused && !adapter->mc_stopping) {
+		for (i = 0; i < ARRAY_SIZE(adapter->mc_pending); i++) {
+			struct hdd_mc_pending *pending = &adapter->mc_pending[i];
+
+			if (hdd_mc_retry_ready(adapter, pending)) {
+				queue_delayed_work(system_freezable_wq,
+						   &adapter->mc_retry_work,
+						   msecs_to_jiffies(HDD_MC_RETRY_MS));
+				return;
+			}
+		}
+	}
+	if (delayed_work_pending(&adapter->mc_retry_work))
+		cancel_delayed_work(&adapter->mc_retry_work);
+}
+
+static bool hdd_mc_enabled(struct wlan_objmgr_vdev *vdev)
+{
+	return ucfg_pmo_is_mc_addr_list_enabled(wlan_vdev_get_psoc(vdev)) &&
+	       ucfg_pmo_is_vdev_supports_offload(vdev);
+}
+
+/* Caller holds mc_list_lock and the netdev address lock. */
+static QDF_STATUS hdd_mc_cache_rx_mode(struct hdd_adapter *adapter,
+				       struct wlan_objmgr_vdev *vdev)
+{
+	struct net_device *dev = adapter->dev;
+	struct wlan_objmgr_psoc *psoc = wlan_vdev_get_psoc(vdev);
+	struct pmo_mc_addr_list_params req = {
+		.psoc = psoc,
+		.vdev_id = wlan_vdev_get_id(vdev),
+	};
+	struct netdev_hw_addr *ha;
+	QDF_STATUS status;
+
+	if ((dev->flags & IFF_ALLMULTI) ||
+	    netdev_mc_count(dev) > ucfg_pmo_max_mc_addr_supported(psoc))
+		return QDF_STATUS_SUCCESS;
+
+	netdev_for_each_mc_addr(ha, dev)
+		ether_addr_copy(req.mc_addr[req.count++].bytes, ha->addr);
+
+	if (adapter->device_mode == QDF_NDI_MODE)
+		req.count = ucfg_nan_append_peer_mc_list(vdev, req.mc_addr,
+							 req.count, ARRAY_SIZE(req.mc_addr));
+	if (!req.count)
+		return QDF_STATUS_SUCCESS;
+
+	status = ucfg_pmo_cache_mc_addr_list(&req);
+	if (QDF_IS_STATUS_ERROR(status))
+		return status;
+
+	WRITE_ONCE(adapter->mc_addr_list.mc_cnt,
+		   min_t(int, req.count, ARRAY_SIZE(adapter->mc_addr_list.addr)));
+	if (!hdd_cm_is_vdev_associated(adapter->deflink))
+		return QDF_STATUS_SUCCESS;
+
+	return ucfg_pmo_enable_mc_addr_filtering_in_fwr(psoc, req.vdev_id,
+						      pmo_mc_list_change_notify);
+}
+
+/* Any clear belongs to the referenced vdev, including when it is secondary. */
+static QDF_STATUS hdd_mc_clear(struct hdd_adapter *adapter,
+			       struct hdd_mc_pending *pending)
+{
+	struct wlan_objmgr_vdev *vdev = pending->vdev;
+	struct wlan_objmgr_psoc *psoc = wlan_vdev_get_psoc(vdev);
+	u8 vdev_id = wlan_vdev_get_id(vdev);
+	QDF_STATUS status;
+
+	if (pending->clear == HDD_MC_CLEAR_RESET)
+		status = ucfg_pmo_reset_mc_addr_list(vdev);
+	else
+		status = ucfg_pmo_disable_mc_addr_filtering_in_fwr(psoc, vdev_id,
+								   pmo_apps_resume);
+	if (QDF_IS_STATUS_ERROR(status))
+		return status;
+
+	if (pending->clear == HDD_MC_CLEAR_RESET && hdd_mc_is_primary(adapter, pending))
+		WRITE_ONCE(adapter->mc_addr_list.mc_cnt, 0);
+	pending->clear = HDD_MC_CLEAR_NONE;
+	return QDF_STATUS_SUCCESS;
+}
+
+static void hdd_mc_finish(struct hdd_mc_pending *pending)
+{
+	if (!pending->clear && !pending->refresh && !pending->refresh_on_connect &&
+	    !pending->suspend_programmed)
+		hdd_mc_release(pending);
+}
+
+/* Requires the address lock if the transaction can install a new list. */
+static QDF_STATUS hdd_mc_reconcile(struct hdd_adapter *adapter,
+				   struct hdd_mc_pending *pending)
+{
+	QDF_STATUS status;
+
+	if (pending->clear) {
+		status = hdd_mc_clear(adapter, pending);
+		if (QDF_IS_STATUS_ERROR(status))
+			return status;
+	}
+
+	if (pending->refresh && hdd_mc_is_primary(adapter, pending)) {
+		status = hdd_mc_cache_rx_mode(adapter, pending->vdev);
+		if (QDF_IS_STATUS_ERROR(status)) {
+			/* An individual SET may have succeeded before another failed. */
+			pending->clear = HDD_MC_CLEAR_RESET;
+			return status;
+		}
+		pending->refresh = false;
+	}
+
+	hdd_mc_finish(pending);
+	return QDF_STATUS_SUCCESS;
+}
+
+static void hdd_mc_report_failure(struct hdd_mc_pending *pending, int err)
+{
+	hdd_err_rl("vdev %u multicast reconciliation failed: %d",
+		   wlan_vdev_get_id(pending->vdev), err);
+}
+
+static void hdd_mc_retry_work(struct work_struct *work)
+{
+	struct hdd_adapter *adapter = container_of(to_delayed_work(work),
+					struct hdd_adapter, mc_retry_work);
+	struct osif_vdev_sync *sync;
+	int err, i;
+
+	/* Match ndo_set_rx_mode's lock order. A blocked transition uses no WMI. */
+	netif_addr_lock_bh(adapter->dev);
+	err = osif_vdev_sync_op_start(adapter->dev, &sync);
+	qdf_spin_lock_bh(&adapter->mc_list_lock);
+	if (adapter->mc_paused || adapter->mc_stopping)
+		goto unlock;
+
+	for (i = 0; i < ARRAY_SIZE(adapter->mc_pending); i++) {
+		struct hdd_mc_pending *pending = &adapter->mc_pending[i];
+		int ret;
+
+		if (!hdd_mc_retry_ready(adapter, pending))
+			continue;
+
+		pending->retries_left--;
+		ret = err ? err : wlan_hdd_validate_context(WLAN_HDD_GET_CTX(adapter));
+		if (!ret)
+			ret = qdf_status_to_os_return(hdd_mc_reconcile(adapter, pending));
+		if (ret && !pending->retries_left)
+			hdd_mc_report_failure(pending, ret);
+	}
+	hdd_mc_schedule(adapter);
+unlock:
+	qdf_spin_unlock_bh(&adapter->mc_list_lock);
+	if (!err)
+		osif_vdev_sync_op_stop(sync);
+	netif_addr_unlock_bh(adapter->dev);
+}
+
+void hdd_mc_set_default_link(struct hdd_adapter *adapter,
+			     struct wlan_hdd_link_info *link)
+{
+	struct hdd_mc_pending *pending;
+	struct wlan_objmgr_vdev *vdev;
+	bool refresh = false;
+	int i;
+
+	qdf_spin_lock_bh(&adapter->mc_list_lock);
+	adapter->deflink = link;
+	if (adapter->mc_stopping || test_bit(HDD_MC_VDEV_CLOSING, &link->link_flags))
+		goto unlock;
+
+	for (i = 0; i < ARRAY_SIZE(adapter->mc_pending); i++)
+		refresh |= adapter->mc_pending[i].refresh;
+	if (!refresh)
+		goto unlock;
+
+	vdev = hdd_objmgr_get_vdev_by_user(link, WLAN_OSIF_ID);
+	if (!vdev)
+		goto unlock;
+
+	if (!hdd_mc_enabled(vdev))
+		goto put_vdev;
+
+	/* Follow the netdev RX mode without moving or losing another vdev's clear. */
+	pending = hdd_mc_find(adapter, vdev, true);
+	if (pending) {
+		pending->clear = HDD_MC_CLEAR_RESET;
+		pending->refresh = true;
+		pending->retries_left = HDD_MC_RETRIES;
+		hdd_mc_schedule(adapter);
+	} else {
+		hdd_err_rl("cannot track multicast link switch for vdev %u",
+			   wlan_vdev_get_id(vdev));
+	}
+put_vdev:
+	hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_ID);
+unlock:
+	qdf_spin_unlock_bh(&adapter->mc_list_lock);
+}
+
+void hdd_mc_disconnect(struct wlan_hdd_link_info *link, struct wlan_objmgr_vdev *vdev)
+{
+	struct hdd_mc_pending *pending;
+	struct hdd_adapter *adapter = link->adapter;
+	QDF_STATUS status;
+
+	qdf_spin_lock_bh(&adapter->mc_list_lock);
+	if (adapter->mc_stopping || !hdd_mc_enabled(vdev))
+		goto unlock;
+
+	/* Retire the callback's vdev even if MLO moved the default link. */
+	if (READ_ONCE(link->vdev) != vdev ||
+	    test_bit(HDD_MC_VDEV_CLOSING, &link->link_flags))
+		goto unlock;
+
+	pending = hdd_mc_find(adapter, vdev, true);
+	if (!pending) {
+		hdd_err_rl("cannot track multicast disconnect for vdev %u",
+			   wlan_vdev_get_id(vdev));
+		goto unlock;
+	}
+	pending->clear = HDD_MC_CLEAR_RESET;
+	pending->refresh_on_connect |= pending->refresh;
+	pending->refresh = false;
+	pending->retries_left = HDD_MC_RETRIES;
+	if (!adapter->mc_paused) {
+		status = hdd_mc_clear(adapter, pending);
+		if (QDF_IS_STATUS_SUCCESS(status))
+			hdd_mc_finish(pending);
+	}
+	hdd_mc_schedule(adapter);
+unlock:
+	qdf_spin_unlock_bh(&adapter->mc_list_lock);
+}
+
+int hdd_mc_suspend(struct hdd_adapter *adapter)
+{
+	struct hdd_mc_pending *pending;
+	struct wlan_objmgr_vdev *vdev;
+	struct wlan_objmgr_psoc *psoc;
+	QDF_STATUS status = QDF_STATUS_SUCCESS;
+	u8 vdev_id;
+	int i;
+
+	/* The address-lock snapshot is the boundary between suspend and resume. */
+	netif_addr_lock_bh(adapter->dev);
+	qdf_spin_lock_bh(&adapter->mc_list_lock);
+	adapter->mc_paused = true;
+	hdd_mc_schedule(adapter);
+
+	for (i = 0; i < ARRAY_SIZE(adapter->mc_pending); i++) {
+		pending = &adapter->mc_pending[i];
+		if (!pending->vdev)
+			continue;
+		status = hdd_mc_reconcile(adapter, pending);
+		if (QDF_IS_STATUS_ERROR(status))
+			goto unlock;
+	}
+
+	if (adapter->mc_stopping ||
+	    test_bit(HDD_MC_VDEV_CLOSING, &adapter->deflink->link_flags))
+		goto unlock;
+
+	vdev = hdd_objmgr_get_vdev_by_user(adapter->deflink, WLAN_OSIF_ID);
+	if (!vdev)
+		goto unlock;
+
+	psoc = wlan_vdev_get_psoc(vdev);
+	if (!hdd_mc_enabled(vdev) || ucfg_pmo_is_active_mode_offloaded(psoc) ||
+	    !ucfg_pmo_is_vdev_connected(vdev) ||
+	    !hdd_cm_is_vdev_associated(adapter->deflink))
+		goto put_vdev;
+
+	pending = hdd_mc_find(adapter, vdev, true);
+	if (!pending) {
+		status = QDF_STATUS_E_FAILURE;
+		goto put_vdev;
+	}
+	/* Also undo a partially submitted SET during suspend abort. */
+	pending->suspend_programmed = true;
+	vdev_id = wlan_vdev_get_id(vdev);
+	status = ucfg_pmo_enable_mc_addr_filtering_in_fwr(psoc, vdev_id,
+							  pmo_apps_suspend);
+put_vdev:
+	hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_ID);
+unlock:
+	qdf_spin_unlock_bh(&adapter->mc_list_lock);
+	netif_addr_unlock_bh(adapter->dev);
+	return qdf_status_to_os_return(status);
+}
+
+void hdd_mc_resume(struct hdd_adapter *adapter)
+{
+	int i;
+
+	qdf_spin_lock_bh(&adapter->mc_list_lock);
+	for (i = 0; i < ARRAY_SIZE(adapter->mc_pending); i++) {
+		struct hdd_mc_pending *pending = &adapter->mc_pending[i];
+
+		if (!pending->suspend_programmed)
+			continue;
+
+		pending->suspend_programmed = false;
+		if (!pending->clear)
+			pending->clear = HDD_MC_CLEAR_RESUME;
+		pending->retries_left = HDD_MC_RETRIES;
+		if (QDF_IS_STATUS_SUCCESS(hdd_mc_clear(adapter, pending)))
+			hdd_mc_finish(pending);
+	}
+	qdf_spin_unlock_bh(&adapter->mc_list_lock);
+}
+
+void hdd_mc_unpause(struct hdd_adapter *adapter)
+{
+	qdf_spin_lock_bh(&adapter->mc_list_lock);
+	adapter->mc_paused = false;
+	hdd_mc_schedule(adapter);
+	qdf_spin_unlock_bh(&adapter->mc_list_lock);
+}
+
+static void hdd_mc_init(struct hdd_adapter *adapter)
+{
+	qdf_spinlock_create(&adapter->mc_list_lock);
+	INIT_DELAYED_WORK(&adapter->mc_retry_work, hdd_mc_retry_work);
+}
+
+void hdd_mc_stop(struct hdd_adapter *adapter)
+{
+	int i;
+
+	qdf_spin_lock_bh(&adapter->mc_list_lock);
+	adapter->mc_stopping = true;
+	for (i = 0; i < ARRAY_SIZE(adapter->mc_pending); i++) {
+		if (adapter->mc_pending[i].vdev)
+			hdd_mc_release(&adapter->mc_pending[i]);
+	}
+	qdf_spin_unlock_bh(&adapter->mc_list_lock);
+	cancel_delayed_work_sync(&adapter->mc_retry_work);
+}
+
+void hdd_mc_reconnect(struct hdd_adapter *adapter, struct wlan_objmgr_vdev *vdev)
+{
+	struct hdd_mc_pending *pending;
+
+	qdf_spin_lock_bh(&adapter->mc_list_lock);
+	pending = hdd_mc_find(adapter, vdev, false);
+	if (pending && (pending->clear == HDD_MC_CLEAR_RESET ||
+			pending->refresh || pending->refresh_on_connect)) {
+		pending->refresh_on_connect = false;
+		pending->refresh = true;
+		pending->retries_left = HDD_MC_RETRIES;
+		hdd_mc_schedule(adapter);
+	}
+	qdf_spin_unlock_bh(&adapter->mc_list_lock);
+}
+
+/* ndo_set_rx_mode and the NAN caller hold the netdev address lock. */
+static void hdd_mc_update_rx_mode(struct hdd_adapter *adapter)
+{
+	struct hdd_mc_pending *pending;
+	struct wlan_objmgr_vdev *vdev;
+
+	qdf_spin_lock_bh(&adapter->mc_list_lock);
+	if (adapter->mc_stopping ||
+	    test_bit(HDD_MC_VDEV_CLOSING, &adapter->deflink->link_flags) ||
+	    !test_bit(SME_SESSION_OPENED, &adapter->deflink->link_flags))
+		goto unlock;
+
+	vdev = hdd_objmgr_get_vdev_by_user(adapter->deflink, WLAN_OSIF_ID);
+	if (!vdev)
+		goto unlock;
+	if (!hdd_mc_enabled(vdev))
+		goto put_vdev;
+
+	pending = hdd_mc_find(adapter, vdev, true);
+	if (!pending) {
+		hdd_err_rl("cannot track multicast update for vdev %u",
+			   wlan_vdev_get_id(vdev));
+		goto put_vdev;
+	}
+	pending->clear = HDD_MC_CLEAR_RESET;
+	pending->refresh_on_connect = false;
+	pending->refresh = true;
+	pending->retries_left = HDD_MC_RETRIES;
+	if (!adapter->mc_paused)
+		hdd_mc_reconcile(adapter, pending);
+	hdd_mc_schedule(adapter);
+put_vdev:
+	hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_ID);
+unlock:
+	qdf_spin_unlock_bh(&adapter->mc_list_lock);
+}
+
 static void __hdd_set_multicast_list(struct net_device *dev)
 {
 	struct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(dev);
-	int i = 0, errno;
-	struct netdev_hw_addr *ha;
 	struct hdd_context *hdd_ctx = WLAN_HDD_GET_CTX(adapter);
-	struct pmo_mc_addr_list_params *mc_list_request = NULL;
-	struct wlan_objmgr_psoc *psoc = hdd_ctx->psoc;
-	int mc_count = 0;
 
-	if (hdd_ctx->hdd_wlan_suspended) {
-		hdd_err_rl("Device is system suspended");
-		return;
-	}
-
-	hdd_enter_dev(dev);
-	if (QDF_GLOBAL_FTM_MODE == hdd_get_conparam())
+	if (hdd_get_conparam() == QDF_GLOBAL_FTM_MODE ||
+	    wlan_hdd_validate_context(hdd_ctx) || hdd_validate_adapter(adapter) ||
+	    hdd_ctx->driver_status == DRIVER_MODULES_CLOSED)
 		return;
 
-	errno = wlan_hdd_validate_context(hdd_ctx);
-	if (errno)
-		return;
-
-	errno = hdd_validate_adapter(adapter);
-	if (errno)
-		return;
-
-	if (hdd_ctx->driver_status == DRIVER_MODULES_CLOSED) {
-		hdd_debug("Driver module is closed");
-		return;
-	}
-
-	mc_list_request = qdf_mem_malloc(sizeof(*mc_list_request));
-	if (!mc_list_request)
-		return;
-
-	qdf_spin_lock_bh(&adapter->mc_list_lock);
-	/* Delete already configured multicast address list */
-	if (adapter->mc_addr_list.mc_cnt > 0)
-		hdd_disable_and_flush_mc_addr_list(adapter,
-			pmo_mc_list_change_notify);
-
-	if (dev->flags & IFF_ALLMULTI) {
-		hdd_debug("allow all multicast frames");
-		hdd_disable_and_flush_mc_addr_list(adapter,
-			pmo_mc_list_change_notify);
-	} else {
-		mc_count = netdev_mc_count(dev);
-		if (mc_count > ucfg_pmo_max_mc_addr_supported(psoc)) {
-			hdd_debug("Exceeded max MC filter addresses (%d). Allowing all MC frames by disabling MC address filtering",
-				  ucfg_pmo_max_mc_addr_supported(psoc));
-			hdd_disable_and_flush_mc_addr_list(adapter,
-				pmo_mc_list_change_notify);
-			adapter->mc_addr_list.mc_cnt = 0;
-			goto free_req;
-		}
-		netdev_for_each_mc_addr(ha, dev) {
-			if (i == mc_count)
-				break;
-			memset(&(mc_list_request->mc_addr[i].bytes),
-				0, ETH_ALEN);
-			memcpy(&(mc_list_request->mc_addr[i].bytes),
-				ha->addr, ETH_ALEN);
-			hdd_debug("mlist[%d] = "QDF_MAC_ADDR_FMT, i,
-				  QDF_MAC_ADDR_REF(mc_list_request->mc_addr[i].bytes));
-			i++;
-		}
-
-		if (adapter->device_mode == QDF_NDI_MODE)
-			hdd_set_derived_multicast_list(psoc, adapter,
-						       mc_list_request,
-						       &mc_count);
-	}
-
-	adapter->mc_addr_list.mc_cnt = mc_count;
-	mc_list_request->psoc = psoc;
-	mc_list_request->vdev_id = adapter->deflink->vdev_id;
-	mc_list_request->count = mc_count;
-
-	errno = hdd_cache_mc_addr_list(mc_list_request);
-	if (errno) {
-		hdd_debug("Failed to cache MC address list for vdev %u; errno:%d",
-			  adapter->deflink->vdev_id, errno);
-		goto free_req;
-	}
-
-	hdd_enable_mc_addr_filtering(adapter, pmo_mc_list_change_notify);
-
-free_req:
-	qdf_spin_unlock_bh(&adapter->mc_list_lock);
-	qdf_mem_free(mc_list_request);
+	hdd_mc_update_rx_mode(adapter);
 }
 
 /**
@@ -6601,7 +6913,9 @@ void hdd_update_multicast_list(struct wlan_objmgr_vdev *vdev)
 		return;
 	}
 
+	netif_addr_lock_bh(net_dev);
 	__hdd_set_multicast_list(net_dev);
+	netif_addr_unlock_bh(net_dev);
 }
 
 #ifdef WLAN_FEATURE_TSF_PTP
@@ -7289,6 +7603,7 @@ void hdd_reset_vdev_info(struct wlan_hdd_link_info *link_info)
 
 int hdd_vdev_destroy(struct wlan_hdd_link_info *link_info)
 {
+	struct hdd_mc_pending *pending;
 	int ret;
 	uint8_t vdev_id;
 	struct hdd_context *hdd_ctx;
@@ -7313,9 +7628,18 @@ int hdd_vdev_destroy(struct wlan_hdd_link_info *link_info)
 	psoc = wlan_vdev_get_psoc(vdev);
 	if (!psoc) {
 		hdd_err("invalid psoc");
+		hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_ID);
 		return -EINVAL;
 	}
 	op_mode = wlan_vdev_mlme_get_opmode(vdev);
+
+	qdf_spin_lock_bh(&link_info->adapter->mc_list_lock);
+	set_bit(HDD_MC_VDEV_CLOSING, &link_info->link_flags);
+	pending = hdd_mc_find(link_info->adapter, vdev, false);
+	if (pending)
+		hdd_mc_release(pending);
+	hdd_mc_schedule(link_info->adapter);
+	qdf_spin_unlock_bh(&link_info->adapter->mc_list_lock);
 
 	hdd_stop_last_active_connection(hdd_ctx, vdev);
 	hdd_check_wait_for_hw_mode_completion(hdd_ctx);
@@ -7760,6 +8084,7 @@ int hdd_vdev_create(struct wlan_hdd_link_info *link_info)
 	}
 
 	hdd_store_vdev_info(link_info, vdev);
+	clear_bit(HDD_MC_VDEV_CLOSING, &link_info->link_flags);
 	osif_cm_osif_priv_init(vdev);
 
 	if (hdd_adapter_is_ml_adapter(adapter))
@@ -8145,6 +8470,7 @@ static void hdd_cleanup_adapter(struct hdd_context *hdd_ctx,
 		return;
 	}
 
+	hdd_mc_stop(adapter);
 	hdd_apf_context_destroy(adapter);
 	qdf_spinlock_destroy(&adapter->mc_list_lock);
 	hdd_adapter_destroy_vdev_info(adapter);
@@ -8913,7 +9239,7 @@ hdd_adapter_disable_all_links(struct hdd_adapter *adapter, bool clear_macaddr)
 		adapter->curr_link_info_map[idx_pos] = idx_pos;
 	}
 
-	adapter->deflink = &adapter->link_info[WLAN_HDD_DEFLINK_IDX];
+	hdd_mc_set_default_link(adapter, &adapter->link_info[WLAN_HDD_DEFLINK_IDX]);
 	adapter->active_links = (1 << adapter->num_links_on_create) - 1;
 }
 #endif
@@ -9050,6 +9376,7 @@ struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 		}
 
 		ndev = adapter->dev;
+		hdd_mc_init(adapter);
 
 		status = ucfg_dp_create_intf(hdd_ctx->psoc, &adapter->mac_addr,
 					     (qdf_netdev_t)adapter->dev);
@@ -9085,9 +9412,7 @@ struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 		INIT_WORK(&adapter->ipv6_notifier_work,
 			  hdd_ipv6_notifier_work_queue);
 #endif
-		if (params->only_wdev_register) {
-			hdd_register_wdev(sta_adapter, adapter, params);
-		} else {
+		if (!params->only_wdev_register) {
 			status = hdd_register_interface(adapter, rtnl_held,
 							params);
 			if (QDF_STATUS_SUCCESS != status)
@@ -9111,6 +9436,7 @@ struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 		}
 
 		ndev = adapter->dev;
+		hdd_mc_init(adapter);
 
 		status = ucfg_dp_create_intf(hdd_ctx->psoc, &adapter->mac_addr,
 					     (qdf_netdev_t)adapter->dev);
@@ -9160,6 +9486,7 @@ struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 		}
 
 		ndev = adapter->dev;
+		hdd_mc_init(adapter);
 
 		status = ucfg_dp_create_intf(hdd_ctx->psoc, &adapter->mac_addr,
 					     (qdf_netdev_t)adapter->dev);
@@ -9195,10 +9522,6 @@ struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 			hdd_adapter_set_sl_ml_adapter(adapter);
 	}
 
-	status = hdd_adapter_feature_update_work_init(adapter);
-	if (QDF_IS_STATUS_ERROR(status))
-		goto err_cleanup_adapter;
-
 	adapter->upgrade_udp_qos_threshold = QCA_WLAN_AC_BK;
 
 	hdd_init_completion(adapter);
@@ -9207,21 +9530,25 @@ struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 		  hdd_stop_sap_due_to_invalid_channel);
 	qdf_list_create(&adapter->blocked_scan_request_q, WLAN_MAX_SCAN_COUNT);
 	qdf_mutex_create(&adapter->blocked_scan_request_q_lock);
-	qdf_spinlock_create(&adapter->mc_list_lock);
 	qdf_event_create(&adapter->peer_cleanup_done);
 	hdd_sta_info_init(&adapter->sta_info_list);
 	hdd_sta_info_init(&adapter->cache_sta_info_list);
 
 	for (i = 0; i < NET_DEV_HOLD_ID_MAX; i++)
-		qdf_atomic_init(
-			&adapter->net_dev_hold_ref_count[NET_DEV_HOLD_ID_MAX]);
+		qdf_atomic_init(&adapter->net_dev_hold_ref_count[i]);
+
+	hdd_apf_context_init(adapter);
+	status = hdd_adapter_feature_update_work_init(adapter);
+	if (QDF_IS_STATUS_ERROR(status))
+		goto err_cleanup_adapter;
 
 	/* Add it to the hdd's session list. */
 	status = hdd_add_adapter_back(hdd_ctx, adapter);
 	if (QDF_STATUS_SUCCESS != status)
 		goto err_destroy_adapter_features_update_work;
 
-	hdd_apf_context_init(adapter);
+	if (params->only_wdev_register)
+		hdd_register_wdev(sta_adapter, adapter, params);
 
 	policy_mgr_set_concurrency_mode(hdd_ctx->psoc, session_type);
 
@@ -9241,15 +9568,22 @@ err_destroy_adapter_features_update_work:
 	hdd_adapter_feature_update_work_deinit(adapter);
 
 err_cleanup_adapter:
-	if (adapter) {
-		hdd_cleanup_adapter(hdd_ctx, adapter, rtnl_held);
-		adapter = NULL;
-	}
+	qdf_list_destroy(&adapter->blocked_scan_request_q);
+	qdf_mutex_destroy(&adapter->blocked_scan_request_q_lock);
+	qdf_event_destroy(&adapter->peer_cleanup_done);
+	ucfg_dp_destroy_intf(hdd_ctx->psoc, &adapter->mac_addr);
+	if (test_bit(NET_DEVICE_REGISTERED, &adapter->event_flags))
+		ndev = NULL; /* unregister owns the netdev */
+	hdd_cleanup_adapter(hdd_ctx, adapter, rtnl_held);
+	goto free_unregistered;
 
 err_destroy_dp_intf:
 	ucfg_dp_destroy_intf(hdd_ctx->psoc, &adapter->mac_addr);
 
 err_free_netdev:
+	hdd_mc_stop(adapter);
+	qdf_spinlock_destroy(&adapter->mc_list_lock);
+free_unregistered:
 	if (ndev)
 		free_netdev(ndev);
 

@@ -500,6 +500,8 @@ QDF_STATUS ucfg_pmo_disable_hw_filter_in_fwr(struct wlan_objmgr_vdev *vdev);
  */
 uint8_t ucfg_pmo_max_mc_addr_supported(struct wlan_objmgr_psoc *psoc);
 
+QDF_STATUS ucfg_pmo_reset_mc_addr_list(struct wlan_objmgr_vdev *vdev);
+
 /**
  * ucfg_pmo_cache_mc_addr_list(): API to cache mc addr list in pmo vdev priv obj
  * @mc_list_config: list configuration
@@ -1659,6 +1661,12 @@ static inline enum pmo_ns_addr_scope
 ucfg_pmo_ns_addr_scope(uint32_t ipv6_scope)
 {
 	return PMO_NS_ADDR_SCOPE_INVALID;
+}
+
+static inline QDF_STATUS
+ucfg_pmo_reset_mc_addr_list(struct wlan_objmgr_vdev *vdev)
+{
+	return QDF_STATUS_SUCCESS;
 }
 
 static inline QDF_STATUS

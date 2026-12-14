@@ -254,6 +254,11 @@ ucfg_pmo_ns_addr_scope(uint32_t ipv6_scope)
 	return PMO_NS_ADDR_SCOPE_INVALID;
 }
 
+QDF_STATUS ucfg_pmo_reset_mc_addr_list(struct wlan_objmgr_vdev *vdev)
+{
+	return pmo_core_reset_mc_addr_list(vdev);
+}
+
 QDF_STATUS ucfg_pmo_cache_mc_addr_list(
 		struct pmo_mc_addr_list_params *mc_list_config)
 {

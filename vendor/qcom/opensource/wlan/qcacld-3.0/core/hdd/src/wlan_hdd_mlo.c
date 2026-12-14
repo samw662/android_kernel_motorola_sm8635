@@ -127,6 +127,8 @@ void hdd_mlo_close_adapter(struct hdd_adapter *link_adapter, bool rtnl_held)
 					  link_adapter->device_mode);
 	link_adapter->wdev.netdev = NULL;
 
+	hdd_mc_stop(link_adapter);
+	qdf_spinlock_destroy(&link_adapter->mc_list_lock);
 	wlan_hdd_unregister_ml_link(link_adapter, rtnl_held);
 	free_netdev(link_adapter->dev);
 
@@ -319,7 +321,7 @@ QDF_STATUS hdd_adapter_link_switch_notification(struct wlan_objmgr_vdev *vdev,
 	if (non_trans_vdev_id != WLAN_INVALID_VDEV_ID) {
 		hdd_adapter_for_each_link_info(adapter, iter_link_info) {
 			if (non_trans_vdev_id == iter_link_info->vdev_id) {
-				adapter->deflink = iter_link_info;
+				hdd_mc_set_default_link(adapter, iter_link_info);
 				found = true;
 				break;
 			}
@@ -439,6 +441,7 @@ bool hdd_adapter_restore_link_vdev_map(struct hdd_adapter *adapter,
 
 		temp_link_info = &adapter->link_info[temp_link_idx];
 
+		qdf_spin_lock_bh(&adapter->mc_list_lock);
 		/* Move VDEV info from current link info */
 		qdf_spin_lock_bh(&temp_link_info->vdev_lock);
 		vdev = temp_link_info->vdev;
@@ -479,6 +482,7 @@ bool hdd_adapter_restore_link_vdev_map(struct hdd_adapter *adapter,
 		link_flags = temp_link_info->link_flags;
 		temp_link_info->link_flags = link_info->link_flags;
 		link_info->link_flags = link_flags;
+		qdf_spin_unlock_bh(&adapter->mc_list_lock);
 
 		/* Update the mapping, current link info's mapping will be
 		 * set to be proper.

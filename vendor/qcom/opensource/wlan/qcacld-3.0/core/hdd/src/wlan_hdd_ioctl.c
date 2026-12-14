@@ -5783,7 +5783,7 @@ static int hdd_set_rx_filter(struct hdd_adapter *adapter, bool action,
 			uint8_t pattern)
 {
 	int ret;
-	uint8_t i, j;
+	u8 i, j, count;
 	tSirRcvFltMcAddrList *filter;
 	struct hdd_context *hdd_ctx = WLAN_HDD_GET_CTX(adapter);
 	mac_handle_t mac_handle;
@@ -5813,9 +5813,10 @@ static int hdd_set_rx_filter(struct hdd_adapter *adapter, bool action,
 	else
 		adapter->addr_filter_pattern = 0;
 
+	count = READ_ONCE(adapter->mc_addr_list.mc_cnt);
 	if (((adapter->device_mode == QDF_STA_MODE) ||
 		(adapter->device_mode == QDF_P2P_CLIENT_MODE)) &&
-		adapter->mc_addr_list.mc_cnt &&
+		count &&
 		hdd_cm_is_vdev_associated(adapter->deflink)) {
 
 
@@ -5824,7 +5825,7 @@ static int hdd_set_rx_filter(struct hdd_adapter *adapter, bool action,
 			return -ENOMEM;
 
 		filter->action = action;
-		for (i = 0, j = 0; i < adapter->mc_addr_list.mc_cnt; i++) {
+		for (i = 0, j = 0; i < count; i++) {
 			if (!memcmp(adapter->mc_addr_list.addr[i],
 				&pattern, 1)) {
 				memcpy(filter->multicastAddr[j].bytes,
@@ -5847,7 +5848,7 @@ static int hdd_set_rx_filter(struct hdd_adapter *adapter, bool action,
 		qdf_mem_free(filter);
 	} else {
 		hdd_debug("mode %d mc_cnt %d",
-			  adapter->device_mode, adapter->mc_addr_list.mc_cnt);
+			  adapter->device_mode, count);
 	}
 
 	return 0;

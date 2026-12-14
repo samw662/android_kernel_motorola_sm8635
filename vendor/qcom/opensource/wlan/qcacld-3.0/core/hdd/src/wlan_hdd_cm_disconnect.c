@@ -410,7 +410,7 @@ hdd_cm_disconnect_complete_pre_user_update(struct wlan_objmgr_vdev *vdev,
 	adapter = link_info->adapter;
 	hdd_conn_set_authenticated(link_info, false);
 	hdd_napi_serialize(0);
-	hdd_disable_and_flush_mc_addr_list(adapter, pmo_peer_disconnect);
+	hdd_mc_disconnect(link_info, vdev);
 	__hdd_cm_disconnect_handler_pre_user_update(link_info);
 
 	hdd_handle_disassociation_event(link_info, &rsp->req.req.bssid);

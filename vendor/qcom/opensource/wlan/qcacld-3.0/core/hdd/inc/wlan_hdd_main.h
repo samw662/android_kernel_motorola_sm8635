@@ -271,6 +271,7 @@ enum hdd_adapter_flags {
 /**
  * enum hdd_link_flags - Event bitmap flags specific to per link
  * @SME_SESSION_OPENED: Firmware vdev has been created
+ * @HDD_MC_VDEV_CLOSING: multicast transactions are closed for teardown
  * @SOFTAP_BSS_STARTED: Software Access Point (SAP) is running
  * @SOFTAP_INIT_DONE: Software Access Point (SAP) is initialized
  * @VENDOR_ACS_RESPONSE_PENDING: Waiting for event for vendor acs
@@ -280,6 +281,7 @@ enum hdd_link_flags {
 	SOFTAP_BSS_STARTED,
 	SOFTAP_INIT_DONE,
 	VENDOR_ACS_RESPONSE_PENDING,
+	HDD_MC_VDEV_CLOSING,
 };
 
 /**
@@ -1169,6 +1171,21 @@ struct wlan_hdd_tx_power {
 	uint32_t tx_pwr_cached_timestamp;
 };
 
+enum hdd_mc_clear_action {
+	HDD_MC_CLEAR_NONE,
+	HDD_MC_CLEAR_RESUME,
+	HDD_MC_CLEAR_RESET,
+};
+
+struct hdd_mc_pending {
+	struct wlan_objmgr_vdev *vdev;
+	enum hdd_mc_clear_action clear;
+	u8 retries_left;
+	bool refresh;
+	bool refresh_on_connect;
+	bool suspend_programmed;
+};
+
 /**
  * struct hdd_adapter - hdd vdev/net_device context
  * @magic: Magic cookie for adapter sanity verification.  Note that this
@@ -1495,6 +1512,12 @@ struct hdd_adapter {
 	qdf_time_t link_state_cached_timestamp;
 #endif
 	uint16_t keep_alive_interval;
+
+	/* At most one multicast transaction per live vdev, under mc_list_lock. */
+	struct delayed_work mc_retry_work;
+	struct hdd_mc_pending mc_pending[WLAN_MAX_ML_BSS_LINKS];
+	bool mc_paused;
+	bool mc_stopping;
 };
 
 #define WLAN_HDD_GET_STATION_CTX_PTR(link_info) (&(link_info)->session.station)
@@ -5495,6 +5518,14 @@ static inline void wlan_hdd_link_speed_update(struct wlan_objmgr_psoc *psoc,
  * Return: none
  */
 void hdd_update_multicast_list(struct wlan_objmgr_vdev *vdev);
+void hdd_mc_set_default_link(struct hdd_adapter *adapter,
+			     struct wlan_hdd_link_info *link);
+void hdd_mc_disconnect(struct wlan_hdd_link_info *link, struct wlan_objmgr_vdev *vdev);
+void hdd_mc_reconnect(struct hdd_adapter *adapter, struct wlan_objmgr_vdev *vdev);
+int hdd_mc_suspend(struct hdd_adapter *adapter);
+void hdd_mc_resume(struct hdd_adapter *adapter);
+void hdd_mc_unpause(struct hdd_adapter *adapter);
+void hdd_mc_stop(struct hdd_adapter *adapter);
 
 /**
  * hdd_set_sar_init_index() - Set SAR safety index at init.

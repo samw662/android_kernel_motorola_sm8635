@@ -856,7 +856,6 @@ void hdd_enable_host_offloads(struct hdd_adapter *adapter,
 	hdd_enable_gtk_offload(vdev);
 	hdd_enable_arp_offload(adapter, vdev, trigger);
 	hdd_enable_ns_offload(adapter, vdev, trigger);
-	hdd_enable_mc_addr_filtering(adapter, trigger);
 	if (adapter->device_mode == QDF_STA_MODE)
 		hdd_enable_igmp_offload(adapter, vdev);
 
@@ -899,7 +898,6 @@ void hdd_disable_host_offloads(struct hdd_adapter *adapter,
 	hdd_disable_gtk_offload(adapter, vdev);
 	hdd_disable_arp_offload(adapter, vdev, trigger);
 	hdd_disable_ns_offload(adapter, vdev, trigger);
-	hdd_disable_mc_addr_filtering(adapter, trigger);
 	if (adapter->device_mode == QDF_STA_MODE)
 		hdd_disable_igmp_offload(adapter, vdev);
 	if (adapter->device_mode != QDF_NDI_MODE)
@@ -1531,73 +1529,6 @@ void hdd_disable_arp_offload(struct hdd_adapter *adapter,
 		hdd_info("fail to disable arp offload");
 }
 
-void hdd_enable_mc_addr_filtering(struct hdd_adapter *adapter,
-				  enum pmo_offload_trigger trigger)
-{
-	struct hdd_context *hdd_ctx = WLAN_HDD_GET_CTX(adapter);
-	QDF_STATUS status;
-
-	if (wlan_hdd_validate_context(hdd_ctx))
-		return;
-
-	if (!hdd_cm_is_vdev_associated(adapter->deflink))
-		return;
-
-	status = ucfg_pmo_enable_mc_addr_filtering_in_fwr(
-						hdd_ctx->psoc,
-						adapter->deflink->vdev_id,
-						trigger);
-	if (QDF_IS_STATUS_ERROR(status))
-		hdd_debug("failed to enable mc list; status:%d", status);
-
-}
-
-void hdd_disable_mc_addr_filtering(struct hdd_adapter *adapter,
-				   enum pmo_offload_trigger trigger)
-{
-	struct hdd_context *hdd_ctx = WLAN_HDD_GET_CTX(adapter);
-	QDF_STATUS status;
-
-	if (wlan_hdd_validate_context(hdd_ctx))
-		return;
-
-	status = ucfg_pmo_disable_mc_addr_filtering_in_fwr(
-						hdd_ctx->psoc,
-						adapter->deflink->vdev_id,
-						trigger);
-	if (QDF_IS_STATUS_ERROR(status))
-		hdd_err("failed to disable mc list; status:%d", status);
-}
-
-int hdd_cache_mc_addr_list(struct pmo_mc_addr_list_params *mc_list_config)
-{
-	QDF_STATUS status;
-
-	status = ucfg_pmo_cache_mc_addr_list(mc_list_config);
-
-	return qdf_status_to_os_return(status);
-}
-
-void hdd_disable_and_flush_mc_addr_list(struct hdd_adapter *adapter,
-					enum pmo_offload_trigger trigger)
-{
-	struct hdd_context *hdd_ctx = WLAN_HDD_GET_CTX(adapter);
-	QDF_STATUS status;
-
-	/* disable mc list first because the mc list is cached in PMO */
-	status = ucfg_pmo_disable_mc_addr_filtering_in_fwr(
-						hdd_ctx->psoc,
-						adapter->deflink->vdev_id,
-						trigger);
-	if (QDF_IS_STATUS_ERROR(status))
-		hdd_debug("failed to disable mc list; status:%d", status);
-
-	status = ucfg_pmo_flush_mc_addr_list(hdd_ctx->psoc,
-					     adapter->deflink->vdev_id);
-	if (QDF_IS_STATUS_ERROR(status))
-		hdd_debug("failed to flush mc list; status:%d", status);
-}
-
 /**
  * hdd_suspend_wlan() - Driver suspend function
  *
@@ -1610,6 +1541,7 @@ hdd_suspend_wlan(void)
 	QDF_STATUS status;
 	struct hdd_adapter *adapter = NULL, *next_adapter = NULL;
 	struct wlan_hdd_link_info *link_info;
+	int ret;
 
 	hdd_debug("WLAN being suspended by OS");
 
@@ -1635,6 +1567,14 @@ hdd_suspend_wlan(void)
 
 			/* Configure supported OffLoads */
 			hdd_enable_host_offloads(adapter, pmo_apps_suspend);
+		}
+		ret = hdd_mc_suspend(adapter);
+		if (ret) {
+			hdd_err_rl("multicast offload prevented suspend: %d", ret);
+			hdd_adapter_dev_put_debug(adapter, NET_DEV_HOLD_SUSPEND_WLAN);
+			if (next_adapter)
+				hdd_adapter_dev_put_debug(next_adapter, NET_DEV_HOLD_SUSPEND_WLAN);
+			return ret;
 		}
 		hdd_adapter_dev_put_debug(adapter, NET_DEV_HOLD_SUSPEND_WLAN);
 	}
@@ -1700,6 +1640,7 @@ static int hdd_resume_wlan(void)
 
 			has_valid_link = true;
 		}
+		hdd_mc_resume(adapter);
 		if (has_valid_link)
 			hdd_restart_tsf_sync_post_wlan_resume(adapter);
 		hdd_adapter_dev_put_debug(adapter, NET_DEV_HOLD_RESUME_WLAN);
@@ -1709,6 +1650,11 @@ static int hdd_resume_wlan(void)
 	ucfg_dp_resume_wlan(hdd_ctx->psoc);
 	status = ucfg_pmo_psoc_user_space_resume_req(hdd_ctx->psoc,
 						     QDF_SYSTEM_SUSPEND);
+	hdd_for_each_adapter_dev_held_safe(hdd_ctx, adapter, next_adapter,
+					   NET_DEV_HOLD_RESUME_WLAN) {
+		hdd_mc_unpause(adapter);
+		hdd_adapter_dev_put_debug(adapter, NET_DEV_HOLD_RESUME_WLAN);
+	}
 	if (QDF_IS_STATUS_ERROR(status))
 		return qdf_status_to_os_return(status);
 
@@ -2129,7 +2075,7 @@ void hdd_handle_cached_commands(void)
 QDF_STATUS hdd_wlan_re_init(void)
 {
 	struct hdd_context *hdd_ctx = NULL;
-	struct hdd_adapter *adapter;
+	struct hdd_adapter *adapter, *iter, *next = NULL;
 	int ret;
 	bool bug_on_reinit_failure = CFG_BUG_ON_REINIT_FAILURE_DEFAULT;
 	bool value;
@@ -2157,6 +2103,12 @@ QDF_STATUS hdd_wlan_re_init(void)
 
 	wlan_hdd_send_svc_nlink_msg(hdd_ctx->radio_index,
 				WLAN_SVC_FW_CRASHED_IND, NULL, 0);
+
+	/* Recovery can bypass the normal resume callback. */
+	hdd_for_each_adapter_dev_held_safe(hdd_ctx, iter, next, NET_DEV_HOLD_RESUME_WLAN) {
+		hdd_mc_unpause(iter);
+		hdd_adapter_dev_put_debug(iter, NET_DEV_HOLD_RESUME_WLAN);
+	}
 
 	/* Restart all adapters */
 	hdd_start_all_adapters(hdd_ctx, false);
