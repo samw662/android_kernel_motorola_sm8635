@@ -25,7 +25,7 @@
 #include <linux/timerfd.h>
 #include <linux/syscalls.h>
 #include <linux/compat.h>
-#include <linux/rcupdate.h>
+#include <linux/mutex.h>
 #include <linux/time_namespace.h>
 
 #include <trace/hooks/fs.h>
@@ -36,20 +36,26 @@ struct timerfd_ctx {
 		struct alarm alarm;
 	} t;
 	ktime_t tintv;
-	ktime_t moffs;
+	u64 wall_clock_seq;
 	wait_queue_head_t wqh;
 	u64 ticks;
 	int clockid;
 	short unsigned expired;
 	short unsigned settime_flags;	/* to show in fdinfo */
-	struct rcu_head rcu;
 	struct list_head clist;
-	spinlock_t cancel_lock;
 	bool might_cancel;
+	bool canceled;
 };
 
 static LIST_HEAD(cancel_list);
-static DEFINE_SPINLOCK(cancel_lock);
+/* Serializes membership and traversal. Take before any ctx->wqh.lock. */
+static DEFINE_MUTEX(cancel_lock);
+
+static bool isrealtime(struct timerfd_ctx *ctx)
+{
+	return ctx->clockid == CLOCK_REALTIME ||
+		ctx->clockid == CLOCK_REALTIME_ALARM;
+}
 
 static inline bool isalarm(struct timerfd_ctx *ctx)
 {
@@ -90,6 +96,24 @@ static enum alarmtimer_restart timerfd_alarmproc(struct alarm *alarm,
 	return ALARMTIMER_NORESTART;
 }
 
+static bool timerfd_check_clock_change(struct timerfd_ctx *ctx)
+{
+	u64 seq;
+
+	lockdep_assert_held(&ctx->wqh.lock);
+	if (!ctx->might_cancel)
+		return false;
+
+	/* Serialize generation consumption with rearming. */
+	seq = timekeeping_get_wall_clock_seq();
+	if (ctx->wall_clock_seq == seq)
+		return false;
+
+	ctx->wall_clock_seq = seq;
+	ctx->canceled = true;
+	return true;
+}
+
 /*
  * Called when the clock was set to cancel the timers in the cancel
  * list. This will wake up processes waiting on these timers. The
@@ -98,23 +122,19 @@ static enum alarmtimer_restart timerfd_alarmproc(struct alarm *alarm,
  */
 void timerfd_clock_was_set(void)
 {
-	ktime_t moffs = ktime_mono_to_real(0);
 	struct timerfd_ctx *ctx;
 	unsigned long flags;
 
-	rcu_read_lock();
-	list_for_each_entry_rcu(ctx, &cancel_list, clist) {
-		if (!ctx->might_cancel)
-			continue;
+	mutex_lock(&cancel_lock);
+	list_for_each_entry(ctx, &cancel_list, clist) {
 		spin_lock_irqsave(&ctx->wqh.lock, flags);
-		if (ctx->moffs != moffs) {
-			ctx->moffs = KTIME_MAX;
+		if (timerfd_check_clock_change(ctx)) {
 			ctx->ticks++;
 			wake_up_locked_poll(&ctx->wqh, EPOLLIN);
 		}
 		spin_unlock_irqrestore(&ctx->wqh.lock, flags);
 	}
-	rcu_read_unlock();
+	mutex_unlock(&cancel_lock);
 }
 
 static void timerfd_resume_work(struct work_struct *work)
@@ -133,47 +153,30 @@ void timerfd_resume(void)
 	schedule_work(&timerfd_work);
 }
 
-static void __timerfd_remove_cancel(struct timerfd_ctx *ctx)
-{
-	if (ctx->might_cancel) {
-		ctx->might_cancel = false;
-		spin_lock(&cancel_lock);
-		list_del_rcu(&ctx->clist);
-		spin_unlock(&cancel_lock);
-	}
-}
-
-static void timerfd_remove_cancel(struct timerfd_ctx *ctx)
-{
-	spin_lock(&ctx->cancel_lock);
-	__timerfd_remove_cancel(ctx);
-	spin_unlock(&ctx->cancel_lock);
-}
-
 static bool timerfd_canceled(struct timerfd_ctx *ctx)
 {
-	if (!ctx->might_cancel || ctx->moffs != KTIME_MAX)
+	if (!ctx->canceled)
 		return false;
-	ctx->moffs = ktime_mono_to_real(0);
+	ctx->canceled = false;
 	return true;
 }
 
 static void timerfd_setup_cancel(struct timerfd_ctx *ctx, int flags)
 {
-	spin_lock(&ctx->cancel_lock);
-	if ((ctx->clockid == CLOCK_REALTIME ||
-	     ctx->clockid == CLOCK_REALTIME_ALARM) &&
-	    (flags & TFD_TIMER_ABSTIME) && (flags & TFD_TIMER_CANCEL_ON_SET)) {
+	lockdep_assert_held(&cancel_lock);
+	lockdep_assert_held(&ctx->wqh.lock);
+	if ((flags & TFD_TIMER_ABSTIME) && (flags & TFD_TIMER_CANCEL_ON_SET)) {
 		if (!ctx->might_cancel) {
 			ctx->might_cancel = true;
-			spin_lock(&cancel_lock);
-			list_add_rcu(&ctx->clist, &cancel_list);
-			spin_unlock(&cancel_lock);
+			list_add(&ctx->clist, &cancel_list);
+			/* Register against the generation current at this sample. */
+			ctx->wall_clock_seq = timekeeping_get_wall_clock_seq();
 		}
-	} else {
-		__timerfd_remove_cancel(ctx);
+	} else if (ctx->might_cancel) {
+		ctx->might_cancel = false;
+		ctx->canceled = false;
+		list_del(&ctx->clist);
 	}
-	spin_unlock(&ctx->cancel_lock);
 }
 
 static ktime_t timerfd_get_remaining(struct timerfd_ctx *ctx)
@@ -192,6 +195,7 @@ static int timerfd_setup(struct timerfd_ctx *ctx, int flags,
 			 const struct itimerspec64 *ktmr)
 {
 	enum hrtimer_mode htmode;
+	bool clock_changed;
 	ktime_t texp;
 	int clockid = ctx->clockid;
 
@@ -225,9 +229,18 @@ static int timerfd_setup(struct timerfd_ctx *ctx, int flags,
 		} else {
 			hrtimer_start(&ctx->t.tmr, texp, htmode);
 		}
+	}
 
-		if (timerfd_canceled(ctx))
-			return -ECANCELED;
+	/* A clock step may be committed with its notification still pending. */
+	clock_changed = timerfd_check_clock_change(ctx);
+	if (texp && timerfd_canceled(ctx))
+		return -ECANCELED;
+
+	/* A disarmed CANCEL_ON_SET fd can still be a clock-change listener. */
+	if (!texp && ctx->canceled) {
+		ctx->ticks = 1;
+		if (clock_changed)
+			wake_up_locked_poll(&ctx->wqh, EPOLLIN);
 	}
 
 	ctx->settime_flags = flags & TFD_SETTIME_FLAGS;
@@ -238,13 +251,18 @@ static int timerfd_release(struct inode *inode, struct file *file)
 {
 	struct timerfd_ctx *ctx = file->private_data;
 
-	timerfd_remove_cancel(ctx);
+	if (isrealtime(ctx)) {
+		mutex_lock(&cancel_lock);
+		if (ctx->might_cancel)
+			list_del(&ctx->clist);
+		mutex_unlock(&cancel_lock);
+	}
 
 	if (isalarm(ctx))
 		alarm_cancel(&ctx->t.alarm);
 	else
 		hrtimer_cancel(&ctx->t.tmr);
-	kfree_rcu(ctx, rcu);
+	kfree(ctx);
 	return 0;
 }
 
@@ -433,7 +451,6 @@ SYSCALL_DEFINE2(timerfd_create, int, clockid, int, flags)
 		return -ENOMEM;
 
 	init_waitqueue_head(&ctx->wqh);
-	spin_lock_init(&ctx->cancel_lock);
 	ctx->clockid = clockid;
 
 	if (isalarm(ctx))
@@ -443,8 +460,6 @@ SYSCALL_DEFINE2(timerfd_create, int, clockid, int, flags)
 			   timerfd_alarmproc);
 	else
 		hrtimer_init(&ctx->t.tmr, clockid, HRTIMER_MODE_ABS);
-
-	ctx->moffs = ktime_mono_to_real(0);
 
 	strlcpy(file_name_buf, "[timerfd]", sizeof(file_name_buf));
 	trace_android_vh_timerfd_create(file_name_buf, sizeof(file_name_buf));
@@ -462,6 +477,7 @@ static int do_timerfd_settime(int ufd, int flags,
 {
 	struct fd f;
 	struct timerfd_ctx *ctx;
+	bool realtime;
 	int ret;
 
 	if ((flags & ~TFD_SETTIME_FLAGS) ||
@@ -478,13 +494,14 @@ static int do_timerfd_settime(int ufd, int flags,
 		return -EPERM;
 	}
 
-	timerfd_setup_cancel(ctx, flags);
-
 	/*
 	 * We need to stop the existing timer before reprogramming
 	 * it to the new values.
 	 */
+	realtime = isrealtime(ctx);
 	for (;;) {
+		if (realtime)
+			mutex_lock(&cancel_lock);
 		spin_lock_irq(&ctx->wqh.lock);
 
 		if (isalarm(ctx)) {
@@ -495,6 +512,8 @@ static int do_timerfd_settime(int ufd, int flags,
 				break;
 		}
 		spin_unlock_irq(&ctx->wqh.lock);
+		if (realtime)
+			mutex_unlock(&cancel_lock);
 
 		if (isalarm(ctx))
 			hrtimer_cancel_wait_running(&ctx->t.alarm.timer);
@@ -521,9 +540,13 @@ static int do_timerfd_settime(int ufd, int flags,
 	/*
 	 * Re-program the timer to the new value ...
 	 */
+	if (realtime)
+		timerfd_setup_cancel(ctx, flags);
 	ret = timerfd_setup(ctx, flags, new);
 
 	spin_unlock_irq(&ctx->wqh.lock);
+	if (realtime)
+		mutex_unlock(&cancel_lock);
 	fdput(f);
 	return ret;
 }

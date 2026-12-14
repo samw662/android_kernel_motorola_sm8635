@@ -358,86 +358,16 @@ spinlock as follows::
 This too assumes that the caller holds ``audit_filter_mutex``.
 
 
-Example 5: Skipping Stale Objects
----------------------------------
+Reusing Removed List Entries
+----------------------------
 
-For some usecases, reader performance can be improved by skipping stale objects
-during read-side list traversal if the object in concern is pending destruction
-after one or more grace periods. One such example can be found in the timerfd
-subsystem. When a ``CLOCK_REALTIME`` clock is reprogrammed - for example due to
-setting of the system time, then all programmed timerfds that depend on this
-clock get triggered and processes waiting on them to expire are woken up in
-advance of their scheduled expiry. To facilitate this, all such timers are added
-to an RCU-managed ``cancel_list`` when they are setup in
-``timerfd_setup_cancel()``::
+An RCU reader can still follow the forward link of a removed entry. An
+entry cannot be reinserted until it is safe to overwrite that link.
 
-	static void timerfd_setup_cancel(struct timerfd_ctx *ctx, int flags)
-	{
-		spin_lock(&ctx->cancel_lock);
-		if ((ctx->clockid == CLOCK_REALTIME &&
-		    (flags & TFD_TIMER_ABSTIME) && (flags & TFD_TIMER_CANCEL_ON_SET)) {
-			if (!ctx->might_cancel) {
-				ctx->might_cancel = true;
-				spin_lock(&cancel_lock);
-				list_add_rcu(&ctx->clist, &cancel_list);
-				spin_unlock(&cancel_lock);
-			}
-		}
-		spin_unlock(&ctx->cancel_lock);
-	}
-
-When a timerfd is freed (fd is closed), then the ``might_cancel`` flag of the
-timerfd object is cleared, the object removed from the ``cancel_list`` and
-destroyed::
-
-	int timerfd_release(struct inode *inode, struct file *file)
-	{
-		struct timerfd_ctx *ctx = file->private_data;
-
-		spin_lock(&ctx->cancel_lock);
-		if (ctx->might_cancel) {
-			ctx->might_cancel = false;
-			spin_lock(&cancel_lock);
-			list_del_rcu(&ctx->clist);
-			spin_unlock(&cancel_lock);
-		}
-		spin_unlock(&ctx->cancel_lock);
-
-		hrtimer_cancel(&ctx->t.tmr);
-		kfree_rcu(ctx, rcu);
-		return 0;
-	}
-
-If the ``CLOCK_REALTIME`` clock is set, for example by a time server, the
-hrtimer framework calls ``timerfd_clock_was_set()`` which walks the
-``cancel_list`` and wakes up processes waiting on the timerfd. While iterating
-the ``cancel_list``, the ``might_cancel`` flag is consulted to skip stale
-objects::
-
-	void timerfd_clock_was_set(void)
-	{
-		struct timerfd_ctx *ctx;
-		unsigned long flags;
-
-		rcu_read_lock();
-		list_for_each_entry_rcu(ctx, &cancel_list, clist) {
-			if (!ctx->might_cancel)
-				continue;
-			spin_lock_irqsave(&ctx->wqh.lock, flags);
-			if (ctx->moffs != ktime_mono_to_real(0)) {
-				ctx->moffs = KTIME_MAX;
-				ctx->ticks++;
-				wake_up_locked_poll(&ctx->wqh, EPOLLIN);
-			}
-			spin_unlock_irqrestore(&ctx->wqh.lock, flags);
-		}
-		rcu_read_unlock();
-	}
-
-The key point here is, because RCU-traversal of the ``cancel_list`` happens
-while objects are being added and removed to the list, sometimes the traversal
-can step on an object that has been removed from the list. In this example, it
-is seen that it is better to skip such objects using a flag.
+For example, timerfd allows a file to repeatedly leave and rejoin the
+clock-change cancellation list. The cancellation list now uses a mutex
+for both traversal and membership changes. Reusing the same list entry
+therefore cannot redirect a notification scan that is already in progress.
 
 
 Summary

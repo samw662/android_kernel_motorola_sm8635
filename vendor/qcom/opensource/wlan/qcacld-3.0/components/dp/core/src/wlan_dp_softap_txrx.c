@@ -826,7 +826,7 @@ QDF_STATUS dp_softap_rx_packet_cbk(void *link_ctx, qdf_nbuf_t rx_buf)
 	qdf_nbuf_t nbuf = NULL;
 	qdf_nbuf_t next = NULL;
 	struct wlan_dp_psoc_context *dp_ctx = NULL;
-	bool is_eapol = false;
+	bool is_eapol;
 	struct dp_tx_rx_stats *stats;
 
 	/* Sanity check on inputs */
@@ -863,8 +863,7 @@ QDF_STATUS dp_softap_rx_packet_cbk(void *link_ctx, qdf_nbuf_t rx_buf)
 
 		dp_softap_inspect_dhcp_packet(dp_link, nbuf, QDF_RX);
 
-		if (qdf_nbuf_is_ipv4_eapol_pkt(nbuf))
-			is_eapol = true;
+		is_eapol = qdf_nbuf_is_ipv4_eapol_pkt(nbuf);
 
 		if (qdf_unlikely(is_eapol &&
 		    !(!qdf_mem_cmp(dp_link->mac_addr.bytes,

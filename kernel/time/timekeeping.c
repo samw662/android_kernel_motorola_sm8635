@@ -56,6 +56,10 @@ static struct {
 
 static struct timekeeper shadow_timekeeper;
 
+/* Protected by tk_core.seq and timekeeper_lock. */
+static ktime_t wall_clock_offset;
+static u64 wall_clock_seq;
+
 /* flag for if timekeeping is suspended */
 int __read_mostly timekeeping_suspended;
 
@@ -771,8 +775,21 @@ static void timekeeping_update(struct timekeeper *tk, unsigned int action)
 	update_fast_timekeeper(&tk->tkr_mono, &tk_fast_mono);
 	update_fast_timekeeper(&tk->tkr_raw,  &tk_fast_raw);
 
-	if (action & TK_CLOCK_WAS_SET)
+	if (action & TK_CLOCK_WAS_SET) {
 		tk->clock_was_set_seq++;
+		if (IS_ENABLED(CONFIG_TIMERFD)) {
+			ktime_t offset = ktime_sub(tk->offs_real, tk->offs_boot);
+
+			/*
+			 * Suspend advances both clocks equally. Record actual
+			 * wall-clock steps here, before notifications can race.
+			 */
+			if (wall_clock_offset != offset) {
+				wall_clock_offset = offset;
+				wall_clock_seq++;
+			}
+		}
+	}
 	/*
 	 * The mirroring of the data to the shadow-timekeeper needs
 	 * to happen last here to ensure we don't over-write the
@@ -936,6 +953,19 @@ ktime_t ktime_mono_to_any(ktime_t tmono, enum tk_offsets offs)
 	return tconv;
 }
 EXPORT_SYMBOL_GPL(ktime_mono_to_any);
+
+u64 timekeeping_get_wall_clock_seq(void)
+{
+	unsigned int seq;
+	u64 generation;
+
+	do {
+		seq = read_seqcount_begin(&tk_core.seq);
+		generation = wall_clock_seq;
+	} while (read_seqcount_retry(&tk_core.seq, seq));
+
+	return generation;
+}
 
 /**
  * ktime_get_raw - Returns the raw monotonic time in ktime_t format
