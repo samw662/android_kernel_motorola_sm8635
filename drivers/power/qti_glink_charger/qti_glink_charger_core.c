@@ -932,13 +932,11 @@ static int qti_charger_get_chg_info(void *data, struct mmi_charger_info *chg_inf
 	chg->chg_info.lpd_present = chg->lpd_info.lpd_present;
 	memcpy(chg_info, &chg->chg_info, sizeof(struct mmi_charger_info));
 
-	if (chg->wls_psy){
-		qti_charger_read(chg, OEM_PROP_WLS_DUMP_INFO,
-					&wls_info,
-					sizeof(struct wls_dump));
-
+	/* The periodic wireless register dump is only used for diagnostics. */
+	if (chg->wls_psy && READ_ONCE(debug_enabled) &&
+	    !qti_charger_read(chg, OEM_PROP_WLS_DUMP_INFO,
+			      &wls_info, sizeof(wls_info)))
 		qti_wireless_charge_dump_info(chg, wls_info);
-	}
 
 #if defined(MSB_DEV)
 	qti_charger_read(chg, OEM_PROP_MSB_DEV_INFO,
@@ -1847,18 +1845,19 @@ static ssize_t tx_mode_vout_show(struct device *dev,
 {
 	struct qti_charger *chg = this_chip;
 	struct wls_dump wls_info;
-	u32 tx_vout = 0;
+	int rc;
+
 	if (!chg) {
 		pr_err("QTI: chip not valid\n");
 		return -ENODEV;
 	}
 
-	qti_charger_read(chg, OEM_PROP_WLS_DUMP_INFO,
-				&wls_info,
-				sizeof(struct wls_dump));
+	rc = qti_charger_read(chg, OEM_PROP_WLS_DUMP_INFO,
+			      &wls_info, sizeof(wls_info));
+	if (rc)
+		return rc;
 
-	tx_vout = wls_info.tx_vrect_mv;
-	return scnprintf(buf, CHG_SHOW_MAX_SIZE, "%d\n", tx_vout);
+	return scnprintf(buf, CHG_SHOW_MAX_SIZE, "%d\n", wls_info.tx_vrect_mv);
 }
 
 static DEVICE_ATTR(tx_mode_vout, S_IRUGO,
@@ -2540,10 +2539,12 @@ static int show_wls_dump_info(struct seq_file *m, void *data)
 {
 	struct qti_charger *chip = m->private;
 	struct wls_dump wls_info;
+	int rc;
 
-	qti_charger_read(chip, OEM_PROP_WLS_DUMP_INFO,
-				&wls_info,
-				sizeof(struct wls_dump));
+	rc = qti_charger_read(chip, OEM_PROP_WLS_DUMP_INFO,
+			      &wls_info, sizeof(wls_info));
+	if (rc)
+		return rc;
 
 	seq_printf(m, "CHIP_ID: 0x%04x\n", wls_info.chip_id);
 
@@ -2604,10 +2605,12 @@ static int show_wls_dump_info(struct seq_file *m, void *data)
 {
 	struct qti_charger *chip = m->private;
 	struct wls_dump wls_info;
+	int rc;
 
-	qti_charger_read(chip, OEM_PROP_WLS_DUMP_INFO,
-				&wls_info,
-				sizeof(struct wls_dump));
+	rc = qti_charger_read(chip, OEM_PROP_WLS_DUMP_INFO,
+			      &wls_info, sizeof(wls_info));
+	if (rc)
+		return rc;
 
 	seq_printf(m, "CHIP_ID: 0x%04x\n", wls_info.chip_id);
 
