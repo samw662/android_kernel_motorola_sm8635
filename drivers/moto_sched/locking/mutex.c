@@ -525,8 +525,9 @@ static void moto_mutex_refresh_work(struct work_struct *work)
 
 		raw_spin_lock_irqsave(&donation_lock, flags);
 		if (refresh_paused || list_empty(&refresh_tasks)) {
+			refresh_armed = false;
 			raw_spin_unlock_irqrestore(&donation_lock, flags);
-			break;
+			return;
 		}
 
 		entry = list_first_entry(&refresh_tasks, struct moto_mutex_task, refresh);
