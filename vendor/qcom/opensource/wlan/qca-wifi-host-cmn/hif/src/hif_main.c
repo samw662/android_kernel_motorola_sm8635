@@ -1732,8 +1732,6 @@ static void hif_reg_write_work(void *arg)
 	int32_t ring_id;
 
 	q_elem = &scn->reg_write_queue[scn->read_idx];
-	q_elem->work_scheduled_time = qdf_get_log_timestamp();
-	q_elem->cpu_id = qdf_get_cpu();
 
 	/* Make sure q_elem consistent in the memory for multi-cores */
 	qdf_rmb();
