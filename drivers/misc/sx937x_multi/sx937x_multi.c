@@ -1642,7 +1642,7 @@ static void sx937x_remove(struct i2c_client *client)
 static int sx937x_suspend(struct device *dev)
 {
 
-	LOG_INFO("sx937x_suspend enter");
+	LOG_DBG("sx937x_suspend enter");
 	if (!MotoTopApproach_ENABLE_FLAG){
 		psx93XX_t this = dev_get_drvdata(dev);
 		psx937x_platform_data_t pdata = 0;
@@ -1654,7 +1654,7 @@ static int sx937x_suspend(struct device *dev)
 			}
 
 			sx937x_i2c_write_16bit(this->bus,SX937X_COMMAND,0xD);//make sx937x in Sleep mode
-			LOG_INFO(LOG_TAG "sx937x suspend:disable irq!\n");
+			LOG_DBG(LOG_TAG "sx937x suspend:disable irq!\n");
 			disable_irq(this->irq);
 			this->suspended = 1;
 		}
@@ -1664,7 +1664,7 @@ static int sx937x_suspend(struct device *dev)
 /***** Kernel Resume *****/
 static int sx937x_resume(struct device *dev)
 {
-	LOG_INFO("sx937x_resume enter");
+	LOG_DBG("sx937x_resume enter");
 	if (!MotoTopApproach_ENABLE_FLAG){
 		psx93XX_t this = dev_get_drvdata(dev);
 		psx937x_platform_data_t pdata = 0;
@@ -1673,7 +1673,7 @@ static int sx937x_resume(struct device *dev)
 			enable_irq(this->irq);
 			sx937x_i2c_write_16bit(this->bus,SX937X_COMMAND,0xC);//Exit from Sleep mode
 			this->suspended = 0;
-			LOG_INFO(LOG_TAG "sx937x resume enableable irq!\n");
+			LOG_DBG(LOG_TAG "sx937x resume enableable irq!\n");
 			/* Restart the watchdog in 2 seconds */
 			if ((pdata = this->hw)) {
 				if (pdata->reinit_on_i2c_failure)
