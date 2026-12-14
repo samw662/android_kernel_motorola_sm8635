@@ -1321,7 +1321,7 @@ static inline unsigned int walt_cfs_mvp_task_limit(struct task_struct *p)
 	return walt_mvp_limit(p, wts->mvp_prio);
 }
 
-static void walt_moto_queue_task(struct rq *rq, struct task_struct *p, int enqueue)
+static void walt_moto_dequeue_task(struct rq *rq, struct task_struct *p)
 {
 #if IS_ENABLED(CONFIG_SCHED_MOTO_UNFAIR)
 	const struct msched_ops *ops;
@@ -1331,7 +1331,7 @@ static void walt_moto_queue_task(struct rq *rq, struct task_struct *p, int enque
 	rcu_read_lock();
 	ops = rcu_dereference(walt_moto_ops);
 	if (ops && ops->queue_ux_task)
-		ops->queue_ux_task(rq, p, enqueue);
+		ops->queue_ux_task(rq, p, 0);
 	rcu_read_unlock();
 #endif
 }
@@ -1628,7 +1628,6 @@ void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p)
 	 */
 	if (!started)
 		walt_mvp_start_runtime(p);
-	walt_moto_queue_task(rq, p, 1);
 }
 
 void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
@@ -1646,7 +1645,7 @@ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
 	 */
 	if (!walt_mutex_mvp_active() && READ_ONCE(p->__state) != TASK_RUNNING)
 		wts->total_exec = 0;
-	walt_moto_queue_task(rq, p, 0);
+	walt_moto_dequeue_task(rq, p);
 }
 
 void walt_cfs_tick(struct rq *rq)
@@ -1734,11 +1733,13 @@ static void walt_cfs_check_preempt_wakeup(void *unused, struct rq *rq, struct ta
 
 	/* current is the first in the queue, so no preemption */
 	*nopreempt = true;
-	trace_walt_cfs_mvp_wakeup_nopreempt(c, wts_c, walt_cfs_mvp_task_limit(c));
+	if (trace_walt_cfs_mvp_wakeup_nopreempt_enabled())
+		trace_walt_cfs_mvp_wakeup_nopreempt(c, wts_c, walt_cfs_mvp_task_limit(c));
 	return;
 preempt:
 	*preempt = true;
-	trace_walt_cfs_mvp_wakeup_preempt(p, wts_p, walt_cfs_mvp_task_limit(p));
+	if (trace_walt_cfs_mvp_wakeup_preempt_enabled())
+		trace_walt_cfs_mvp_wakeup_preempt(p, wts_p, walt_cfs_mvp_task_limit(p));
 }
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
@@ -1814,7 +1815,8 @@ static void walt_cfs_replace_next_task_fair(void *unused, struct rq *rq, struct 
 			 (*p)->on_rq, task_thread_info(*p)->cpu,
 			 cpu_of(rq), ((*p)->flags & PF_KTHREAD));
 
-	trace_walt_cfs_mvp_pick_next(mvp, wts, walt_cfs_mvp_task_limit(mvp));
+	if (trace_walt_cfs_mvp_pick_next_enabled())
+		trace_walt_cfs_mvp_pick_next(mvp, wts, walt_cfs_mvp_task_limit(mvp));
 }
 
 void walt_cfs_init(void)
