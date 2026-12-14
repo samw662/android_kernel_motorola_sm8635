@@ -433,6 +433,7 @@ QDF_STATUS ucfg_mc_cp_stats_inc_wake_lock_stats_by_protocol(
 	psoc_mc_stats = psoc_cp_stats_priv->obj_stats;
 
 	if (!psoc_mc_stats) {
+		wlan_cp_stats_psoc_obj_unlock(psoc_cp_stats_priv);
 		cp_stats_err("psoc mc stats is null");
 		return QDF_STATUS_E_NULL_VALUE;
 	}
@@ -485,6 +486,7 @@ QDF_STATUS ucfg_mc_cp_stats_inc_wake_lock_stats_by_dst_addr(
 	wlan_cp_stats_psoc_obj_lock(psoc_cp_stats_priv);
 	psoc_mc_stats = psoc_cp_stats_priv->obj_stats;
 	if (!psoc_mc_stats) {
+		wlan_cp_stats_psoc_obj_unlock(psoc_cp_stats_priv);
 		cp_stats_err("psoc mc stats is null");
 		return QDF_STATUS_E_NULL_VALUE;
 	}
@@ -544,63 +546,10 @@ QDF_STATUS ucfg_mc_cp_stats_inc_wake_lock_stats(struct wlan_objmgr_psoc *psoc,
 	return status;
 }
 
-/**
- * vdev_iterator() - iterator function to collect wake_lock_stats from all vdev
- * @psoc: pointer to psoc object
- * @vdev: pointer to vdev object
- * @arg: stats object pointer passed as arg
- *
- * Return - none
- */
-static void vdev_iterator(struct wlan_objmgr_psoc *psoc, void *vdev, void *arg)
-{
-	struct wake_lock_stats *vdev_stats;
-	struct wake_lock_stats *stats = arg;
-	struct psoc_cp_stats *psoc_cp_stats_priv;
-	struct psoc_mc_cp_stats *psoc_mc_stats;
-
-	psoc_cp_stats_priv = wlan_cp_stats_get_psoc_stats_obj(psoc);
-	if (!psoc_cp_stats_priv) {
-		cp_stats_err("psoc cp stats object is null");
-		return;
-	}
-
-	psoc_mc_stats = psoc_cp_stats_priv->obj_stats;
-	if (!psoc_mc_stats) {
-		cp_stats_err("psoc mc stats is null");
-		return;
-	}
-
-	vdev_stats = &psoc_mc_stats->wow_stats;
-
-	stats->ucast_wake_up_count += vdev_stats->ucast_wake_up_count;
-	stats->bcast_wake_up_count += vdev_stats->bcast_wake_up_count;
-	stats->ipv4_mcast_wake_up_count += vdev_stats->ipv4_mcast_wake_up_count;
-	stats->ipv6_mcast_wake_up_count += vdev_stats->ipv6_mcast_wake_up_count;
-	stats->ipv6_mcast_ra_stats += vdev_stats->ipv6_mcast_ra_stats;
-	stats->ipv6_mcast_ns_stats += vdev_stats->ipv6_mcast_ns_stats;
-	stats->ipv6_mcast_na_stats += vdev_stats->ipv6_mcast_na_stats;
-	stats->icmpv4_count += vdev_stats->icmpv4_count;
-	stats->icmpv6_count += vdev_stats->icmpv6_count;
-	stats->rssi_breach_wake_up_count +=
-			vdev_stats->rssi_breach_wake_up_count;
-	stats->low_rssi_wake_up_count += vdev_stats->low_rssi_wake_up_count;
-	stats->gscan_wake_up_count += vdev_stats->gscan_wake_up_count;
-	stats->pno_complete_wake_up_count +=
-			vdev_stats->pno_complete_wake_up_count;
-	stats->pno_match_wake_up_count += vdev_stats->pno_match_wake_up_count;
-	stats->oem_response_wake_up_count +=
-			vdev_stats->oem_response_wake_up_count;
-	stats->uc_drop_wake_up_count += vdev_stats->uc_drop_wake_up_count;
-	stats->fatal_event_wake_up_count +=
-			vdev_stats->fatal_event_wake_up_count;
-	stats->pwr_save_fail_detected += vdev_stats->pwr_save_fail_detected;
-	stats->scan_11d += vdev_stats->scan_11d;
-}
-
-QDF_STATUS ucfg_mc_cp_stats_get_psoc_wake_lock_stats(
-						struct wlan_objmgr_psoc *psoc,
-						struct wake_lock_stats *stats)
+static QDF_STATUS
+mc_cp_stats_copy_wow_stats(struct wlan_objmgr_psoc *psoc,
+			   struct wake_lock_stats *stats,
+			   uint32_t *unspecified)
 {
 	struct psoc_cp_stats *psoc_cp_stats_priv;
 	struct psoc_mc_cp_stats *psoc_mc_stats;
@@ -613,12 +562,25 @@ QDF_STATUS ucfg_mc_cp_stats_get_psoc_wake_lock_stats(
 
 	wlan_cp_stats_psoc_obj_lock(psoc_cp_stats_priv);
 	psoc_mc_stats = psoc_cp_stats_priv->obj_stats;
-	/* iterate through all vdevs, and get wow stats from vdev_cs object */
-	wlan_objmgr_iterate_obj_list(psoc, WLAN_VDEV_OP, vdev_iterator,
-				     stats, true, WLAN_CP_STATS_ID);
+	if (!psoc_mc_stats) {
+		wlan_cp_stats_psoc_obj_unlock(psoc_cp_stats_priv);
+		cp_stats_err("psoc mc stats is null");
+		return QDF_STATUS_E_NULL_VALUE;
+	}
+
+	qdf_mem_copy(stats, &psoc_mc_stats->wow_stats, sizeof(*stats));
+	if (unspecified)
+		*unspecified = psoc_mc_stats->wow_unspecified_wake_up_count;
 	wlan_cp_stats_psoc_obj_unlock(psoc_cp_stats_priv);
 
 	return QDF_STATUS_SUCCESS;
+}
+
+QDF_STATUS
+ucfg_mc_cp_stats_get_psoc_wake_lock_stats(struct wlan_objmgr_psoc *psoc,
+					  struct wake_lock_stats *stats)
+{
+	return mc_cp_stats_copy_wow_stats(psoc, stats, NULL);
 }
 
 QDF_STATUS ucfg_mc_cp_stats_get_vdev_wake_lock_stats(
@@ -626,8 +588,6 @@ QDF_STATUS ucfg_mc_cp_stats_get_vdev_wake_lock_stats(
 						struct wake_lock_stats *stats)
 {
 	struct wlan_objmgr_psoc *psoc;
-	struct psoc_cp_stats *psoc_cp_stats_priv;
-	struct psoc_mc_cp_stats *psoc_mc_stats;
 
 	wlan_vdev_obj_lock(vdev);
 	psoc = wlan_vdev_get_psoc(vdev);
@@ -638,25 +598,7 @@ QDF_STATUS ucfg_mc_cp_stats_get_vdev_wake_lock_stats(
 	}
 	wlan_vdev_obj_unlock(vdev);
 
-	psoc_cp_stats_priv = wlan_cp_stats_get_psoc_stats_obj(psoc);
-	if (!psoc_cp_stats_priv) {
-		cp_stats_err("psoc cp stats object is null");
-		return QDF_STATUS_E_NULL_VALUE;
-	}
-
-	wlan_cp_stats_psoc_obj_lock(psoc_cp_stats_priv);
-	psoc_mc_stats = psoc_cp_stats_priv->obj_stats;
-
-	if (!psoc_mc_stats) {
-		cp_stats_err("psoc mc stats is null");
-		return QDF_STATUS_E_NULL_VALUE;
-	}
-
-	qdf_mem_copy(stats, &psoc_mc_stats->wow_stats, sizeof(*stats));
-
-	wlan_cp_stats_psoc_obj_unlock(psoc_cp_stats_priv);
-
-	return QDF_STATUS_SUCCESS;
+	return ucfg_mc_cp_stats_get_psoc_wake_lock_stats(psoc, stats);
 }
 
 QDF_STATUS ucfg_mc_cp_stats_write_wow_stats(
@@ -666,26 +608,13 @@ QDF_STATUS ucfg_mc_cp_stats_write_wow_stats(
 	QDF_STATUS status;
 	uint32_t unspecified_wake_count;
 	struct wake_lock_stats wow_stats = {0};
-	struct psoc_mc_cp_stats *psoc_mc_stats;
-	struct psoc_cp_stats *psoc_cp_stats_priv;
 
-	psoc_cp_stats_priv = wlan_cp_stats_get_psoc_stats_obj(psoc);
-	if (!psoc_cp_stats_priv) {
-		cp_stats_err("psoc cp stats object is null");
-		return QDF_STATUS_E_NULL_VALUE;
-	}
-
-	/* get stats from psoc */
-	status = ucfg_mc_cp_stats_get_psoc_wake_lock_stats(psoc, &wow_stats);
+	status = mc_cp_stats_copy_wow_stats(psoc, &wow_stats,
+					    &unspecified_wake_count);
 	if (QDF_IS_STATUS_ERROR(status)) {
 		cp_stats_err("Failed to get WoW stats");
 		return status;
 	}
-
-	wlan_cp_stats_psoc_obj_lock(psoc_cp_stats_priv);
-	psoc_mc_stats = psoc_cp_stats_priv->obj_stats;
-	unspecified_wake_count = psoc_mc_stats->wow_unspecified_wake_up_count;
-	wlan_cp_stats_psoc_obj_unlock(psoc_cp_stats_priv);
 
 	*ret = qdf_scnprintf(buffer, max_len,
 			     "WoW Wake Reasons\n"

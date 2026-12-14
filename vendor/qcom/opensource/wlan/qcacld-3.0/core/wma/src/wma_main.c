@@ -2215,7 +2215,8 @@ static void wma_state_info_dump(char **buf_ptr, uint16_t *size)
 	t_wma_handle *wma;
 	char *buf = *buf_ptr;
 	struct wma_txrx_node *iface;
-	struct wake_lock_stats stats;
+	struct wake_lock_stats stats = {0};
+	bool have_stats = false;
 	struct wlan_objmgr_vdev *vdev;
 	uint32_t rate_flag;
 	QDF_STATUS status;
@@ -2240,7 +2241,11 @@ static void wma_state_info_dump(char **buf_ptr, uint16_t *size)
 						vdev_id, WLAN_LEGACY_WMA_ID);
 		if (!vdev)
 			continue;
-		ucfg_mc_cp_stats_get_vdev_wake_lock_stats(vdev, &stats);
+		if (!have_stats) {
+			status = ucfg_mc_cp_stats_get_psoc_wake_lock_stats(wma->psoc,
+									   &stats);
+			have_stats = QDF_IS_STATUS_SUCCESS(status);
+		}
 		len += qdf_scnprintf(buf + len, *size - len,
 			"\n"
 			"vdev_id %d\n"

@@ -102,7 +102,7 @@ static bool is_wakeup_event_console_logs_enabled = false;
 
 void wma_set_wakeup_logs_to_console(bool value)
 {
-	is_wakeup_event_console_logs_enabled = value;
+	WRITE_ONCE(is_wakeup_event_console_logs_enabled, value);
 }
 
 #if defined(FEATURE_WLAN_DIAG_SUPPORT)
@@ -2199,11 +2199,31 @@ static void wma_inc_wow_stats(t_wma_handle *wma,
 					     wake_info->wake_reason);
 }
 
-static void wma_wow_stats_display(struct wake_lock_stats *stats)
+static bool wma_wow_stats_log_enabled(bool console)
 {
-	wma_conditional_log(is_wakeup_event_console_logs_enabled,
+	QDF_TRACE_LEVEL level = console ? QDF_TRACE_LEVEL_INFO : QDF_TRACE_LEVEL_DEBUG;
+
+#if !defined(WLAN_DEBUG) && !defined(DEBUG) && !defined(QDF_TRACE_PRINT_ENABLE)
+	return false;
+#endif
+
+#ifndef WLAN_LOG_INFO
+	if (console)
+		return false;
+#endif
+#ifndef WLAN_LOG_DEBUG
+	if (!console)
+		return false;
+#endif
+	return qdf_print_is_verbose_enabled(qdf_get_pidx(), QDF_MODULE_ID_WMA,
+					    level);
+}
+
+static void wma_wow_stats_display(struct wake_lock_stats *stats, bool console)
+{
+	wma_conditional_log(console,
 			    "WLAN wake reason counters:");
-	wma_conditional_log(is_wakeup_event_console_logs_enabled,
+	wma_conditional_log(console,
 			    "uc:%d bc:%d v4_mc:%d v6_mc:%d ra:%d ns:%d na:%d "
 			    "icmp:%d icmpv6:%d",
 			    stats->ucast_wake_up_count,
@@ -2216,7 +2236,7 @@ static void wma_wow_stats_display(struct wake_lock_stats *stats)
 			    stats->icmpv4_count,
 			    stats->icmpv6_count);
 
-	wma_conditional_log(is_wakeup_event_console_logs_enabled,
+	wma_conditional_log(console,
 			    "assoc:%d disassoc:%d assoc_resp:%d reassoc:%d "
 			    "reassoc_resp:%d auth:%d deauth:%d action:%d",
 			    stats->mgmt_assoc,
@@ -2228,7 +2248,7 @@ static void wma_wow_stats_display(struct wake_lock_stats *stats)
 			    stats->mgmt_deauth,
 			    stats->mgmt_action);
 
-	wma_conditional_log(is_wakeup_event_console_logs_enabled,
+	wma_conditional_log(console,
 			    "pno_match:%d pno_complete:%d gscan:%d low_rssi:%d"
 			    " rssi_breach:%d oem:%d ucdrop:%d scan_11d:%d"
 			    " fatal_event:%d",
@@ -2244,13 +2264,11 @@ static void wma_wow_stats_display(struct wake_lock_stats *stats)
 }
 
 static void wma_print_wow_stats(t_wma_handle *wma,
-				WOW_EVENT_INFO_fixed_param *wake_info)
+				WOW_EVENT_INFO_fixed_param *wake_info, bool console)
 {
 	struct wlan_objmgr_vdev *vdev;
 	struct wake_lock_stats stats = {0};
-
-	if (!wma_wow_reason_has_stats(wake_info->wake_reason))
-		return;
+	QDF_STATUS status;
 
 	vdev = wlan_objmgr_get_vdev_by_id_from_psoc(wma->psoc,
 						    wake_info->vdev_id,
@@ -2261,9 +2279,10 @@ static void wma_print_wow_stats(t_wma_handle *wma,
 		return;
 	}
 
-	ucfg_mc_cp_stats_get_vdev_wake_lock_stats(vdev, &stats);
+	status = ucfg_mc_cp_stats_get_vdev_wake_lock_stats(vdev, &stats);
 	wlan_objmgr_vdev_release_ref(vdev, WLAN_LEGACY_WMA_ID);
-	wma_wow_stats_display(&stats);
+	if (QDF_IS_STATUS_SUCCESS(status))
+		wma_wow_stats_display(&stats, console);
 }
 
 #ifdef FEATURE_WLAN_EXTSCAN
@@ -3805,6 +3824,7 @@ int wma_wow_wakeup_host_event(void *handle, uint8_t *event, uint32_t len)
 	t_wma_handle *wma = handle;
 	WMI_WOW_WAKEUP_HOST_EVENTID_param_tlvs *event_param;
 	WOW_EVENT_INFO_fixed_param *wake_info;
+	bool console, print_stats;
 
 	if (!wma || !wma->psoc)
 		return -EINVAL;
@@ -3831,7 +3851,11 @@ int wma_wow_wakeup_host_event(void *handle, uint8_t *event, uint32_t len)
 
 	ucfg_pmo_psoc_wakeup_host_event_received(wma->psoc);
 
-	wma_print_wow_stats(wma, wake_info);
+	console = READ_ONCE(is_wakeup_event_console_logs_enabled);
+	print_stats = wma_wow_reason_has_stats(wake_info->wake_reason) &&
+		      wma_wow_stats_log_enabled(console);
+	if (print_stats)
+		wma_print_wow_stats(wma, wake_info, console);
 	/* split based on payload type */
 	if (is_piggybacked_event(wake_info->wake_reason))
 		errno = wma_wake_event_piggybacked(wma, event_param, len);
@@ -3841,7 +3865,8 @@ int wma_wow_wakeup_host_event(void *handle, uint8_t *event, uint32_t len)
 		errno = wma_wake_event_no_payload(wma, event_param, len);
 
 	wma_inc_wow_stats(wma, wake_info);
-	wma_print_wow_stats(wma, wake_info);
+	if (print_stats)
+		wma_print_wow_stats(wma, wake_info, console);
 	wma_acquire_wow_wakelock(wma, wake_info->wake_reason);
 
 	return errno;
