@@ -421,7 +421,7 @@ static int adspsleepmon_suspend_notify(struct notifier_block *nb,
 		 * TODO
 		 * Not acquiring mutex here, see if it is needed!
 		 */
-		pr_info("PM_POST_SUSPEND\n");
+		pr_debug("PM_POST_SUSPEND\n");
 		if (!g_adspsleepmon.audio_stats.num_sessions ||
 			(g_adspsleepmon.audio_stats.num_sessions ==
 				g_adspsleepmon.audio_stats.num_lpi_sessions)) {
@@ -1238,9 +1238,9 @@ static int adspsleepmon_worker(void *data)
 			continue;
 
 
-		pr_info("timer_event = %d,suspend_event = %d\n",
-				g_adspsleepmon.timer_event,
-				g_adspsleepmon.suspend_event);
+		pr_debug("timer_event = %d,suspend_event = %d\n",
+			 g_adspsleepmon.timer_event,
+			 g_adspsleepmon.suspend_event);
 
 		/*
 		 * Handle timer event.
@@ -1632,10 +1632,10 @@ static long adspsleepmon_device_ioctl(struct file *file,
 		g_adspsleepmon.audio_stats.num_sessions = num_sessions;
 		g_adspsleepmon.audio_stats.num_lpi_sessions = num_lpi_sessions;
 
-		pr_info("Audio: num_sessions=%d,num_lpi_sessions=%d,timer_pending=%d\n",
-						g_adspsleepmon.audio_stats.num_sessions,
-						g_adspsleepmon.audio_stats.num_lpi_sessions,
-						g_adspsleepmon.timer_pending);
+		pr_debug("Audio: num_sessions=%d,num_lpi_sessions=%d,timer_pending=%d\n",
+			 g_adspsleepmon.audio_stats.num_sessions,
+			 g_adspsleepmon.audio_stats.num_lpi_sessions,
+			 g_adspsleepmon.timer_pending);
 
 		mutex_unlock(&g_adspsleepmon.lock);
 		/*
