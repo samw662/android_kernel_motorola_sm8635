@@ -111,6 +111,9 @@ uint32_t ucfg_nan_get_active_peers(struct wlan_objmgr_vdev *vdev);
 void ucfg_nan_set_peer_mc_list(struct wlan_objmgr_vdev *vdev,
 			       struct qdf_mac_addr peer_mac_addr);
 
+int ucfg_nan_append_peer_mc_list(struct wlan_objmgr_vdev *vdev,
+				 struct qdf_mac_addr *list, int count, int capacity);
+
 /**
  * ucfg_nan_get_peer_mc_list: API to get peer multicast address list
  * @vdev: pointer to vdev object
@@ -673,6 +676,13 @@ bool ucfg_is_nan_allowed_on_freq(struct wlan_objmgr_pdev *pdev, uint32_t freq)
 static inline bool ucfg_get_disable_6g_nan(struct wlan_objmgr_psoc *psoc)
 {
 	return true;
+}
+
+static inline int
+ucfg_nan_append_peer_mc_list(struct wlan_objmgr_vdev *vdev,
+			     struct qdf_mac_addr *list, int count, int capacity)
+{
+	return count;
 }
 
 static inline void

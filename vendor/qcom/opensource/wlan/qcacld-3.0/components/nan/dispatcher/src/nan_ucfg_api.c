@@ -214,7 +214,7 @@ inline void ucfg_nan_set_peer_mc_list(struct wlan_objmgr_vdev *vdev,
 	struct nan_vdev_priv_obj *priv_obj = nan_get_vdev_priv_obj(vdev);
 	uint32_t max_ndp_sessions = 0;
 	struct wlan_objmgr_psoc *psoc = wlan_vdev_get_psoc(vdev);
-	int i, list_idx = 0;
+	int i;
 
 	if (!priv_obj) {
 		nan_err("priv_obj is null");
@@ -230,24 +230,53 @@ inline void ucfg_nan_set_peer_mc_list(struct wlan_objmgr_vdev *vdev,
 
 	qdf_spin_lock_bh(&priv_obj->lock);
 	for (i = 0; i < max_ndp_sessions; i++) {
-		if (qdf_is_macaddr_zero(&priv_obj->peer_mc_addr_list[i])) {
-			list_idx = i;
+		if (qdf_is_macaddr_zero(&priv_obj->peer_mc_addr_list[i]))
 			break;
-		}
 	}
-	if (list_idx == max_ndp_sessions) {
+	if (i == max_ndp_sessions) {
 		nan_err("Peer multicast address list is full");
 		qdf_spin_unlock_bh(&priv_obj->lock);
+		return;
 	}
 	/* Derive peer multicast addr */
 	peer_mac_addr.bytes[0] = 0x33;
 	peer_mac_addr.bytes[1] = 0x33;
 	peer_mac_addr.bytes[2] = 0xff;
-	priv_obj->peer_mc_addr_list[list_idx] = peer_mac_addr;
+	priv_obj->peer_mc_addr_list[i] = peer_mac_addr;
 
 	qdf_spin_unlock_bh(&priv_obj->lock);
 
 	ucfg_nan_update_mc_list(vdev);
+}
+
+int ucfg_nan_append_peer_mc_list(struct wlan_objmgr_vdev *vdev,
+				 struct qdf_mac_addr *list, int count, int capacity)
+{
+	struct nan_vdev_priv_obj *priv = nan_get_vdev_priv_obj(vdev);
+	u32 sessions = 0;
+	int i, j;
+
+	if (!priv || count >= capacity)
+		return count;
+
+	cfg_nan_get_ndp_max_sessions(wlan_vdev_get_psoc(vdev), &sessions);
+	sessions = min_t(u32, sessions, ARRAY_SIZE(priv->peer_mc_addr_list));
+	qdf_spin_lock_bh(&priv->lock);
+	for (i = 0; i < sessions && count < capacity; i++) {
+		struct qdf_mac_addr *peer = &priv->peer_mc_addr_list[i];
+
+		if (qdf_is_macaddr_zero(peer))
+			continue;
+		for (j = 0; j < count; j++) {
+			if (qdf_is_macaddr_equal(&list[j], peer))
+				break;
+		}
+		if (j == count)
+			list[count++] = *peer;
+	}
+	qdf_spin_unlock_bh(&priv->lock);
+
+	return count;
 }
 
 inline void ucfg_nan_get_peer_mc_list(
