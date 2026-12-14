@@ -1599,20 +1599,6 @@ void hdd_disable_and_flush_mc_addr_list(struct hdd_adapter *adapter,
 }
 
 /**
- * hdd_update_conn_state_mask() - record info needed by wma_suspend_req
- * @adapter: adapter to get info from
- * @conn_state_mask: mask of connection info
- *
- * currently only need to send connection info.
- */
-static void hdd_update_conn_state_mask(struct hdd_adapter *adapter,
-				       uint32_t *conn_state_mask)
-{
-	if (hdd_cm_is_vdev_associated(adapter->deflink))
-		*conn_state_mask |= (1 << adapter->deflink->vdev_id);
-}
-
-/**
  * hdd_suspend_wlan() - Driver suspend function
  *
  * Return: 0 on success else error code.
@@ -1623,10 +1609,9 @@ hdd_suspend_wlan(void)
 	struct hdd_context *hdd_ctx;
 	QDF_STATUS status;
 	struct hdd_adapter *adapter = NULL, *next_adapter = NULL;
-	uint32_t conn_state_mask = 0;
 	struct wlan_hdd_link_info *link_info;
 
-	hdd_info("WLAN being suspended by OS");
+	hdd_debug("WLAN being suspended by OS");
 
 	hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
 	if (!hdd_ctx)
@@ -1650,7 +1635,6 @@ hdd_suspend_wlan(void)
 
 			/* Configure supported OffLoads */
 			hdd_enable_host_offloads(adapter, pmo_apps_suspend);
-			hdd_update_conn_state_mask(adapter, &conn_state_mask);
 		}
 		hdd_adapter_dev_put_debug(adapter, NET_DEV_HOLD_SUSPEND_WLAN);
 	}
@@ -1683,7 +1667,7 @@ static int hdd_resume_wlan(void)
 	QDF_STATUS status;
 	struct wlan_hdd_link_info *link_info;
 
-	hdd_info("WLAN being resumed by OS");
+	hdd_debug("WLAN being resumed by OS");
 
 	hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
 	if (!hdd_ctx)

@@ -3051,7 +3051,6 @@ static int wma_wake_event_packet(
 	uint32_t length)
 {
 	WOW_EVENT_INFO_fixed_param *wake_info;
-	struct wma_txrx_node *vdev;
 	uint8_t *packet;
 	uint32_t packet_len;
 
@@ -3102,11 +3101,10 @@ static int wma_wake_event_packet(
 	case WOW_REASON_PACKET_FILTER_MATCH:
 	case WOW_REASON_DELAYED_WAKEUP_HOST_CFG_TIMER_ELAPSED:
 	case WOW_REASON_DELAYED_WAKEUP_DATA_STORE_LIST_FULL:
-		wma_info("Wake event packet:");
+		wma_debug("Wake event packet:");
 		qdf_trace_hex_dump(QDF_MODULE_ID_WMA, QDF_TRACE_LEVEL_DEBUG,
 				   packet, packet_len);
 
-		vdev = &wma->interfaces[wake_info->vdev_id];
 		wma_wow_parse_data_pkt(wma, wake_info->vdev_id,
 				       packet, packet_len);
 		break;
