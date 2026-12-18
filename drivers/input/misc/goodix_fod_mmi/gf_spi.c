@@ -101,11 +101,13 @@ static struct gf_key_map maps[] = {
 #endif
 };
 #ifdef MMI_RELAY_MODULE
-struct FPS_data {
-	unsigned int enabled;
-	unsigned int state;
-	struct notifier_block   relay_notif;
-} *fpsData;
+struct gf_relay {
+	struct notifier_block notifier;
+	bool enabled;
+	int state;
+};
+
+static struct gf_relay *gf_relay;
 #endif
 /* Callers hold device_list_lock while changing the IRQ and wake state. */
 static void gf_set_irq_wake(struct gf_dev *gf_dev, bool enable)
@@ -152,64 +154,60 @@ static void gf_disable_irq(struct gf_dev *gf_dev)
 	gf_set_irq_wake(gf_dev, false);
 }
 #ifdef MMI_RELAY_MODULE
-static int fps_mmi_relay_cb(struct notifier_block *self,
-					unsigned long event, void *p)
+static int gf_relay_event(struct notifier_block *nb, unsigned long event, void *data)
 {
-	struct FPS_data *mdata = container_of(
-			self, struct FPS_data, relay_notif);
-
-	if (!mdata)
-		return -ENODEV;
+	struct gf_relay *relay = container_of(nb, struct gf_relay, notifier);
+	int state;
 
 	if (event == RELAY_NOTIFY_REGISTER) {
-		int state = mdata->state;
-		mdata->enabled = 1;
-		/* send current FPS state on register request */
-		relay_notifier_fire(BLOCKING, FPS, 0xBEEF, (void *)&state);
-		pr_info("%s: FPS reported state %d\n", __func__, state);
+		WRITE_ONCE(relay->enabled, true);
+		state = READ_ONCE(relay->state);
+		relay_notifier_fire(BLOCKING, FPS, 0xBEEF, &state);
+	} else if (event == RELAY_NOTIFY_UNREGISTER) {
+		WRITE_ONCE(relay->enabled, false);
+	}
+	return NOTIFY_DONE;
+}
 
-	} else if (event == RELAY_NOTIFY_UNREGISTER)
-		mdata->enabled = 0;
+static void gf_relay_unregister(void *data)
+{
+	struct gf_relay *relay = data;
 
+	mutex_lock(&device_list_lock);
+	gf_relay = NULL;
+	mutex_unlock(&device_list_lock);
+	relay_unregister_action(BLOCKING, MMI_RELAY, &relay->notifier);
+}
+
+static int gf_relay_init(struct device *dev)
+{
+	struct gf_relay *relay;
+	int rc;
+
+	relay = devm_kzalloc(dev, sizeof(*relay), GFP_KERNEL);
+	if (!relay)
+		return -ENOMEM;
+	relay->notifier.notifier_call = gf_relay_event;
+	rc = relay_register_action(BLOCKING, MMI_RELAY, &relay->notifier);
+	if (rc)
+		return rc;
+	rc = devm_add_action_or_reset(dev, gf_relay_unregister, relay);
+	if (rc)
+		return rc;
+	mutex_lock(&device_list_lock);
+	gf_relay = relay;
+	mutex_unlock(&device_list_lock);
 	return 0;
 }
 
-
-static struct FPS_data *FPS_init(struct device *dev)
+static void gf_relay_notify(int state)
 {
-	struct FPS_data *mdata = devm_kzalloc(dev,
-			sizeof(struct FPS_data), GFP_KERNEL);
-
-	mdata->relay_notif.notifier_call = fps_mmi_relay_cb;
-	/* register a blocking notification to receive notify form MMI_RELAY dev*/
-	relay_register_action(BLOCKING, MMI_RELAY, &mdata->relay_notif);
-
-	return mdata;
-}
-
-void FPS_notify(unsigned long stype, int state)
-{
-	struct FPS_data *mdata = fpsData;
-
-	pr_debug("%s: Enter", __func__);
-
-	if (!mdata) {
-		pr_err("%s: FPS notifier not initialized yet\n", __func__);
+	lockdep_assert_held(&device_list_lock);
+	if (!gf_relay || !READ_ONCE(gf_relay->enabled) || gf_relay->state == state)
 		return;
-	} else if (!mdata->enabled) {
-		pr_debug("%s: !mdata->enabled", __func__);
-		return;
-	}
 
-	pr_debug("%s: FPS current state %d -> (0x%x)\n", __func__,
-	       mdata->state, state);
-
-	if (mdata->state != state) {
-		mdata->state = state;
-		relay_notifier_fire(BLOCKING, FPS, 0xBEEF, (void *)&state);
-		pr_debug("%s: FPS notification sent\n", __func__);
-	} else
-		pr_warn("%s: mdata->state==state", __func__);
+	WRITE_ONCE(gf_relay->state, state);
+	relay_notifier_fire(BLOCKING, FPS, 0xBEEF, &state);
 }
 #endif
 static ssize_t dev_enable_set(struct device *dev,
@@ -217,7 +215,9 @@ static ssize_t dev_enable_set(struct device *dev,
 {
 	int state = (*buf == '1') ? 1 : 0;
 #ifdef MMI_RELAY_MODULE
-	FPS_notify(0xbeef, state);
+	mutex_lock(&device_list_lock);
+	gf_relay_notify(state);
+	mutex_unlock(&device_list_lock);
 #endif
 	dev_dbg(dev, "%s state = %d\n", __func__, state);
 	return count;
@@ -616,7 +616,7 @@ static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			break;
 		}
 #ifdef MMI_RELAY_MODULE
-		FPS_notify(0xbeef, (dev_enable == 0)? 0: 1);
+		gf_relay_notify(!!dev_enable);
 #endif
 		pr_debug("%s device enable status %d\n", __func__, dev_enable);
 		break;
@@ -967,7 +967,9 @@ static int gf_probe(struct platform_device *pdev)
 	if (status)
 		dev_warn(dev, "failed to initialize IRQ wakeup: %d\n", status);
 #ifdef MMI_RELAY_MODULE
-	fpsData = FPS_init(dev);
+	status = gf_relay_init(dev);
+	if (status)
+		dev_warn(dev, "Optional FPS relay unavailable: %d\n", status);
 #endif
 	status = sysfs_create_group(&dev->kobj, &attribute_group);
 	if (status) {
