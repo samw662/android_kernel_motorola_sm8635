@@ -244,6 +244,25 @@ pkt_capture_process_from_queue(struct pkt_capture_mon_context *mon_ctx)
 	spin_unlock_bh(&mon_ctx->mon_queue_lock);
 }
 
+static bool pkt_capture_mon_ack_suspend(struct pkt_capture_mon_context *ctx)
+{
+	bool pending;
+
+	if (!test_bit(PKT_CAPTURE_RX_SUSPEND_EVENT, &ctx->mon_event_flag))
+		return false;
+
+	spin_lock(&ctx->mon_thread_lock);
+	pending = test_and_clear_bit(PKT_CAPTURE_RX_SUSPEND_EVENT,
+				     &ctx->mon_event_flag);
+	if (pending) {
+		reinit_completion(&ctx->resume_mon_event);
+		complete(&ctx->suspend_mon_event);
+	}
+	spin_unlock(&ctx->mon_thread_lock);
+
+	return pending;
+}
+
 /**
  * pkt_capture_mon_thread() - packet capture mon thread
  * @arg: Pointer to vdev object manager
@@ -301,13 +320,7 @@ static int pkt_capture_mon_thread(void *arg)
 				     &mon_ctx->mon_event_flag)) {
 				clear_bit(PKT_CAPTURE_RX_SHUTDOWN_EVENT,
 					  &mon_ctx->mon_event_flag);
-				if (test_bit(
-					PKT_CAPTURE_RX_SUSPEND_EVENT,
-					&mon_ctx->mon_event_flag)) {
-					clear_bit(PKT_CAPTURE_RX_SUSPEND_EVENT,
-						  &mon_ctx->mon_event_flag);
-					complete(&mon_ctx->suspend_mon_event);
-				}
+				pkt_capture_mon_ack_suspend(mon_ctx);
 				pkt_capture_info("Shutting down pktcap thread");
 				shutdown = true;
 				break;
@@ -324,14 +337,7 @@ static int pkt_capture_mon_thread(void *arg)
 			else
 				complete(&mon_ctx->mon_register_event);
 
-			if (test_bit(PKT_CAPTURE_RX_SUSPEND_EVENT,
-				     &mon_ctx->mon_event_flag)) {
-				clear_bit(PKT_CAPTURE_RX_SUSPEND_EVENT,
-					  &mon_ctx->mon_event_flag);
-				spin_lock(&mon_ctx->mon_thread_lock);
-				INIT_COMPLETION(mon_ctx->resume_mon_event);
-				complete(&mon_ctx->suspend_mon_event);
-				spin_unlock(&mon_ctx->mon_thread_lock);
+			if (pkt_capture_mon_ack_suspend(mon_ctx)) {
 				wait_for_completion_interruptible
 					(&mon_ctx->resume_mon_event);
 			}
@@ -434,6 +440,7 @@ int pkt_capture_suspend_mon_thread(struct wlan_objmgr_vdev *vdev)
 		return -EINVAL;
 	}
 
+	reinit_completion(&mon_ctx->suspend_mon_event);
 	set_bit(PKT_CAPTURE_RX_SUSPEND_EVENT,
 		&mon_ctx->mon_event_flag);
 	wake_up_interruptible(&mon_ctx->mon_wait_queue);
@@ -441,8 +448,11 @@ int pkt_capture_suspend_mon_thread(struct wlan_objmgr_vdev *vdev)
 			&mon_ctx->suspend_mon_event,
 			msecs_to_jiffies(PKT_CAPTURE_SUSPEND_TIMEOUT));
 	if (!rc) {
+		spin_lock(&mon_ctx->mon_thread_lock);
 		clear_bit(PKT_CAPTURE_RX_SUSPEND_EVENT,
 			  &mon_ctx->mon_event_flag);
+		complete(&mon_ctx->resume_mon_event);
+		spin_unlock(&mon_ctx->mon_thread_lock);
 		pkt_capture_err("Failed to suspend packet capture mon thread");
 		return -EINVAL;
 	}
@@ -472,8 +482,10 @@ void pkt_capture_resume_mon_thread(struct wlan_objmgr_vdev *vdev)
 		return;
 	}
 
-	if (mon_ctx->is_mon_thread_suspended)
+	if (mon_ctx->is_mon_thread_suspended) {
 		complete(&mon_ctx->resume_mon_event);
+		mon_ctx->is_mon_thread_suspended = false;
+	}
 }
 
 QDF_STATUS

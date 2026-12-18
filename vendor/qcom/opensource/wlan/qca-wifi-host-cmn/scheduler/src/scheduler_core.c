@@ -351,6 +351,7 @@ void scheduler_core_msg_free(struct scheduler_msg *msg)
 static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
 					    bool *shutdown)
 {
+	bool suspend = false;
 	int i;
 	QDF_STATUS status;
 	struct scheduler_msg *msg;
@@ -368,14 +369,6 @@ static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
 					&sch_ctx->sch_event_flag)) {
 			sched_debug("scheduler thread signaled to shutdown");
 			*shutdown = true;
-
-			/* Check for any Suspend Indication */
-			if (qdf_atomic_test_and_clear_bit(MC_SUSPEND_EVENT_MASK,
-						&sch_ctx->sch_event_flag)) {
-				/* Unblock anyone waiting on suspend */
-				if (gp_sched_ctx->hdd_callback)
-					gp_sched_ctx->hdd_callback();
-			}
 
 			break;
 		}
@@ -410,17 +403,20 @@ static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
 		i = 0;
 	}
 
-	/* Check for any Suspend Indication */
-	if (qdf_atomic_test_and_clear_bit(MC_SUSPEND_EVENT_MASK,
-			&sch_ctx->sch_event_flag)) {
+	/* Serialize claiming a suspend request with HDD timeout cancellation. */
+	if (qdf_atomic_test_bit(MC_SUSPEND_EVENT_MASK,
+				&sch_ctx->sch_event_flag)) {
 		qdf_spin_lock(&sch_ctx->sch_thread_lock);
-		qdf_event_reset(&sch_ctx->resume_sch_event);
-		/* controller thread suspend completion callback */
-		if (gp_sched_ctx->hdd_callback)
-			gp_sched_ctx->hdd_callback();
+		if (qdf_atomic_test_and_clear_bit(MC_SUSPEND_EVENT_MASK,
+						  &sch_ctx->sch_event_flag)) {
+			qdf_event_reset(&sch_ctx->resume_sch_event);
+			if (sch_ctx->hdd_callback)
+				sch_ctx->hdd_callback();
+			suspend = !*shutdown;
+		}
 		qdf_spin_unlock(&sch_ctx->sch_thread_lock);
-		/* Wait for resume indication */
-		qdf_wait_single_event(&sch_ctx->resume_sch_event, 0);
+		if (suspend)
+			qdf_wait_single_event(&sch_ctx->resume_sch_event, 0);
 	}
 
 	return;  /* Nothing to process wait on wait queue */

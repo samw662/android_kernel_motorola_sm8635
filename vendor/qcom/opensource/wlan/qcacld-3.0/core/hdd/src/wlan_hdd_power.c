@@ -155,6 +155,7 @@ int wlan_hdd_rx_thread_suspend(struct hdd_context *hdd_ctx)
 		return 0;
 
 	/* Suspend tlshim rx thread */
+	reinit_completion(&cds_sched_context->ol_suspend_rx_event);
 	set_bit(RX_SUSPEND_EVENT, &cds_sched_context->ol_rx_event_flag);
 	wake_up_interruptible(&cds_sched_context->ol_rx_wait_queue);
 	rc = wait_for_completion_timeout(&cds_sched_context->
@@ -163,8 +164,11 @@ int wlan_hdd_rx_thread_suspend(struct hdd_context *hdd_ctx)
 					 (HDD_RXTHREAD_SUSPEND_TIMEOUT)
 					);
 	if (!rc) {
+		spin_lock(&cds_sched_context->ol_rx_thread_lock);
 		clear_bit(RX_SUSPEND_EVENT,
 			  &cds_sched_context->ol_rx_event_flag);
+		complete(&cds_sched_context->ol_resume_rx_event);
+		spin_unlock(&cds_sched_context->ol_rx_thread_lock);
 		hdd_err("Failed to stop tl_shim rx thread");
 		return -EINVAL;
 	}
@@ -2603,6 +2607,7 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
 	}
 
 	/* Suspend control path scheduler */
+	reinit_completion(&hdd_ctx->mc_sus_event_var);
 	scheduler_register_hdd_suspend_callback(hdd_suspend_cb);
 	scheduler_set_event_mask(MC_SUSPEND_EVENT);
 	scheduler_wake_up_controller_thread();
@@ -2612,6 +2617,7 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
 		msecs_to_jiffies(WLAN_WAIT_TIME_MCTHREAD_SUSPEND));
 	if (!rc) {
 		scheduler_clear_event_mask(MC_SUSPEND_EVENT);
+		scheduler_resume();
 		hdd_err("Failed to stop mc thread");
 		goto resume_tx;
 	}

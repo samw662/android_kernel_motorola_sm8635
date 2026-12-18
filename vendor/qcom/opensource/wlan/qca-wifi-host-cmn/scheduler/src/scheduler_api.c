@@ -403,8 +403,12 @@ void scheduler_clear_event_mask(uint32_t event_mask)
 {
 	struct scheduler_ctx *sched_ctx = scheduler_get_context();
 
-	if (sched_ctx)
-		qdf_atomic_clear_bit(event_mask, &sched_ctx->sch_event_flag);
+	if (!sched_ctx)
+		return;
+
+	qdf_spin_lock(&sched_ctx->sch_thread_lock);
+	qdf_atomic_clear_bit(event_mask, &sched_ctx->sch_event_flag);
+	qdf_spin_unlock(&sched_ctx->sch_thread_lock);
 }
 
 QDF_STATUS scheduler_target_if_mq_handler(struct scheduler_msg *msg)
