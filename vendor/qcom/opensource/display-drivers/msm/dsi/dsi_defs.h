@@ -783,6 +783,7 @@ enum dsi_error_status {
 	DSI_LP_Rx_TIMEOUT,
 	DSI_PLL_UNLOCK_ERR,
 	DSI_ERR_INTR_ALL,
+	DSI_CMD_DMA_TIMEOUT, /* software recovery event */
 };
 
 /* structure containing the delays required for dynamic clk */
@@ -865,5 +866,7 @@ static inline bool dsi_is_type_cphy(struct dsi_host_common_cfg *cfg)
  * Return: error code.
  */
 int dsi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd);
+void dsi_host_restore_result(struct mipi_dsi_host *host, int rc);
+int dsi_host_transfer_sync(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd);
 
 #endif /* _DSI_DEFS_H_ */

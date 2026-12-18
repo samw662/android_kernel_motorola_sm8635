@@ -8,6 +8,7 @@
 #include <linux/err.h>
 #include <linux/regulator/consumer.h>
 #include <linux/clk.h>
+#include <linux/interrupt.h>
 #include <linux/of_irq.h>
 #include <video/mipi_display.h>
 
@@ -33,8 +34,6 @@
 #define DSI_CTRL_TX_TO_MS     1200
 
 #define TO_ON_OFF(x) ((x) ? "ON" : "OFF")
-
-#define CEIL(x, y)              (((x) + ((y)-1)) / (y))
 
 #define TICKS_IN_MICRO_SECOND    1000000
 
@@ -373,92 +372,174 @@ dsi_ctrl_get_aspace(struct dsi_ctrl *dsi_ctrl,
 	return msm_gem_smmu_address_space_get(dsi_ctrl->drm_dev, domain);
 }
 
-static void dsi_ctrl_dma_cmd_wait_for_done(struct dsi_ctrl *dsi_ctrl)
+static void dsi_ctrl_disable_status_interrupt_locked(struct dsi_ctrl *ctrl, u32 intr_idx)
 {
-	int ret = 0;
-	u32 status;
-	u32 mask = DSI_CMD_MODE_DMA_DONE;
-	struct dsi_ctrl_hw_ops dsi_hw_ops;
+	struct dsi_ctrl_interrupts *irq = &ctrl->irq_info;
 
-	dsi_hw_ops = dsi_ctrl->hw.ops;
-	SDE_EVT32(dsi_ctrl->cell_index, SDE_EVTLOG_FUNC_ENTRY);
+	lockdep_assert_held(&irq->irq_lock);
+	if (!irq->irq_stat_refcount[intr_idx] || --irq->irq_stat_refcount[intr_idx])
+		return;
 
-	ret = wait_for_completion_timeout(
-			&dsi_ctrl->irq_info.cmd_dma_done,
-			msecs_to_jiffies(DSI_CTRL_TX_TO_MS));
-	if (ret == 0 && !atomic_read(&dsi_ctrl->dma_irq_trig)) {
-		status = dsi_hw_ops.get_interrupt_status(&dsi_ctrl->hw);
-		if (status & mask) {
-			status |= (DSI_CMD_MODE_DMA_DONE | DSI_BTA_DONE);
-			dsi_hw_ops.clear_interrupt_status(&dsi_ctrl->hw,
-					status);
-			SDE_EVT32(dsi_ctrl->cell_index, SDE_EVTLOG_FUNC_CASE1);
-			DSI_CTRL_WARN(dsi_ctrl,
-					"dma_tx done but irq not triggered\n");
-		} else {
-			SDE_EVT32(dsi_ctrl->cell_index, SDE_EVTLOG_ERROR);
-			DSI_CTRL_ERR(dsi_ctrl,
-					"Command transfer failed\n");
-		}
-		dsi_ctrl_disable_status_interrupt(dsi_ctrl,
-					DSI_SINT_CMD_MODE_DMA_DONE);
-	}
-	SDE_EVT32(dsi_ctrl->cell_index, SDE_EVTLOG_FUNC_EXIT);
-
+	irq->irq_stat_mask &= ~BIT(intr_idx);
+	ctrl->hw.ops.enable_status_interrupts(&ctrl->hw, irq->irq_stat_mask);
+	if (!irq->irq_stat_mask && irq->irq_num >= 0)
+		disable_irq_nosync(irq->irq_num);
 }
 
-/**
- * dsi_ctrl_clear_dma_status -   API to clear DMA status
- * @dsi_ctrl:                   DSI controller handle.
- */
-static void dsi_ctrl_clear_dma_status(struct dsi_ctrl *dsi_ctrl)
+static int dsi_ctrl_dma_cmd_wait_for_done(struct dsi_ctrl *ctrl, bool sync)
 {
-	struct dsi_ctrl_hw_ops dsi_hw_ops;
-	u32 status = 0;
+	struct dsi_ctrl_hw_ops *ops = &ctrl->hw.ops;
+	unsigned long flags;
+	u32 status;
+	int rc = 0;
 
-	if (!dsi_ctrl) {
-		DSI_CTRL_ERR(dsi_ctrl, "Invalid params\n");
-		return;
+	if (wait_for_completion_timeout(&ctrl->irq_info.cmd_dma_done,
+					msecs_to_jiffies(DSI_CTRL_TX_TO_MS)))
+		return 0;
+
+	/* Claim the timeout vote under the same lock as the ISR's DONE snapshot. */
+	spin_lock_irqsave(&ctrl->irq_info.irq_lock, flags);
+	if (!atomic_read(&ctrl->dma_irq_trig)) {
+		status = ops->get_interrupt_status(&ctrl->hw);
+		if (sync && (status & DSI_ERROR))
+			WRITE_ONCE(ctrl->cmd_sync_error, true);
+		if (status & DSI_CMD_MODE_DMA_DONE)
+			rc = dsi_ctrl_hw_cmn_ack_cmd_dma_done(&ctrl->hw);
+		else
+			rc = -ETIMEDOUT;
+		if (rc)
+			WRITE_ONCE(ctrl->cmd_dma_blocked, true);
+		dsi_ctrl_disable_status_interrupt_locked(ctrl, DSI_SINT_CMD_MODE_DMA_DONE);
 	}
+	spin_unlock_irqrestore(&ctrl->irq_info.irq_lock, flags);
 
+	if (ctrl->irq_info.irq_num >= 0)
+		synchronize_irq(ctrl->irq_info.irq_num);
+	if (rc)
+		DSI_CTRL_ERR(ctrl, "Command DMA completion failed: %d\n", rc);
+	return rc;
+}
 
-	dsi_hw_ops = dsi_ctrl->hw.ops;
+static int dsi_ctrl_drain_cmd_dma_locked(struct dsi_ctrl *dsi_ctrl, bool reset)
+{
+	struct dsi_ctrl_hw_ops *ops = &dsi_ctrl->hw.ops;
+	int irq = dsi_ctrl->irq_info.irq_num;
+	unsigned long flags;
+	int rc;
+
+	lockdep_assert_held(&dsi_ctrl->ctrl_lock);
+
+	if (irq < 0)
+		return -EOPNOTSUPP;
+	/* The hard IRQ handler takes irq_lock, never ctrl_lock. */
+	synchronize_irq(irq);
+	rc = dsi_ctrl_hw_cmn_wait_for_cmd_dma_idle(&dsi_ctrl->hw);
+	if (rc)
+		return rc;
+	spin_lock_irqsave(&dsi_ctrl->irq_info.irq_lock, flags);
+	if (dsi_ctrl->irq_info.irq_stat_mask & BIT(DSI_SINT_CMD_MODE_DMA_DONE))
+		rc = -EBUSY;
+	else if (!reset && READ_ONCE(dsi_ctrl->cmd_dma_blocked) &&
+		 !atomic_read(&dsi_ctrl->dma_irq_trig) &&
+		 !(ops->get_interrupt_status(&dsi_ctrl->hw) & DSI_CMD_MODE_DMA_DONE))
+		rc = -EAGAIN;
+	else
+		rc = dsi_ctrl_hw_cmn_ack_cmd_dma_done(&dsi_ctrl->hw);
+	spin_unlock_irqrestore(&dsi_ctrl->irq_info.irq_lock, flags);
+	if (rc)
+		return rc;
+	synchronize_irq(irq);
+	atomic_set(&dsi_ctrl->dma_irq_trig, 0);
+	reinit_completion(&dsi_ctrl->irq_info.cmd_dma_done);
+	return 0;
+}
+
+static int dsi_ctrl_release_transfer(struct dsi_ctrl *dsi_ctrl)
+{
+	int rc, first_error;
+	struct dsi_clk_ctrl_info clk_info;
+	u32 mask = BIT(DSI_FIFO_OVERFLOW);
 
 	mutex_lock(&dsi_ctrl->ctrl_lock);
 
-	status = dsi_hw_ops.poll_dma_status(&dsi_ctrl->hw);
-	SDE_EVT32(dsi_ctrl->cell_index, SDE_EVTLOG_FUNC_ENTRY, status);
+	SDE_EVT32(SDE_EVTLOG_FUNC_ENTRY, dsi_ctrl->cell_index, dsi_ctrl->pending_cmd_flags);
 
-	status |= (DSI_CMD_MODE_DMA_DONE | DSI_BTA_DONE);
-	dsi_hw_ops.clear_interrupt_status(&dsi_ctrl->hw, status);
+	/* Command engine disable, unmask overflow, remove vote on clocks and gdsc */
+	rc = dsi_ctrl_set_cmd_engine_state(dsi_ctrl, DSI_CTRL_ENGINE_OFF, false);
+	first_error = rc;
+	if (rc)
+		DSI_CTRL_ERR(dsi_ctrl, "failed to disable command engine\n");
+
+	if (!(dsi_ctrl->pending_cmd_flags & DSI_CTRL_CMD_READ))
+		dsi_ctrl_mask_error_status_interrupts(dsi_ctrl, mask, false);
 
 	mutex_unlock(&dsi_ctrl->ctrl_lock);
+
+	clk_info.client = DSI_CLK_REQ_DSI_CLIENT;
+	clk_info.clk_type = DSI_ALL_CLKS;
+	clk_info.clk_state = DSI_CLK_OFF;
+
+	rc = dsi_ctrl->clk_cb.dsi_clk_cb(dsi_ctrl->clk_cb.priv, clk_info);
+	if (rc)
+		DSI_CTRL_ERR(dsi_ctrl, "failed to disable clocks\n");
+
+	if (!first_error)
+		first_error = rc;
+	rc = pm_runtime_put_sync(dsi_ctrl->drm_dev->dev);
+	return first_error ?: min(rc, 0);
 }
 
-static void dsi_ctrl_post_cmd_transfer(struct dsi_ctrl *dsi_ctrl)
+void dsi_ctrl_request_dma_recovery(struct dsi_ctrl *ctrl)
 {
+	struct dsi_event_cb_info *cb = &ctrl->irq_info.irq_err_cb;
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctrl->irq_info.irq_lock, flags);
+	if (cb->event_cb)
+		cb->event_cb(cb->event_usr_ptr, DSI_CMD_DMA_TIMEOUT, ctrl->cell_index,
+			     0, 0, 0, 0);
+	spin_unlock_irqrestore(&ctrl->irq_info.irq_lock, flags);
+}
+
+static int dsi_ctrl_post_cmd_transfer(struct dsi_ctrl *dsi_ctrl, bool triggered)
+{
+	int rc = 0, release_rc;
 	struct dsi_ctrl_hw_ops dsi_hw_ops = dsi_ctrl->hw.ops;
 
 	SDE_EVT32(SDE_EVTLOG_FUNC_ENTRY, dsi_ctrl->cell_index, dsi_ctrl->pending_cmd_flags);
 
-	/* In case of broadcast messages, we poll on the slave controller. */
-	if ((dsi_ctrl->pending_cmd_flags & DSI_CTRL_CMD_BROADCAST) &&
-			!(dsi_ctrl->pending_cmd_flags & DSI_CTRL_CMD_BROADCAST_MASTER)) {
-		dsi_ctrl_clear_dma_status(dsi_ctrl);
+	if (!triggered) {
+		/* Discard an unfinished batch before releasing its resources. */
+		mutex_lock(&dsi_ctrl->ctrl_lock);
+		dsi_ctrl->cmd_len = 0;
+		mutex_unlock(&dsi_ctrl->ctrl_lock);
 	} else if (!(dsi_ctrl->pending_cmd_flags & DSI_CTRL_CMD_READ)) {
 		/* Wait for read command transfer to complete is done in dsi_message_rx. */
-		dsi_ctrl_dma_cmd_wait_for_done(dsi_ctrl);
+		rc = dsi_ctrl_dma_cmd_wait_for_done(dsi_ctrl,
+				dsi_ctrl->pending_cmd_flags & DSI_CTRL_CMD_SYNC);
 	}
-
 	mutex_lock(&dsi_ctrl->ctrl_lock);
+
+	if (dsi_ctrl->pending_cmd_flags & DSI_CTRL_CMD_SYNC) {
+		if (!rc && READ_ONCE(dsi_ctrl->cmd_sync_error))
+			rc = -EIO;
+		dsi_ctrl->cmd_sync_active = false;
+	}
 
 	if (dsi_ctrl->hw.reset_trig_ctrl)
 		dsi_hw_ops.reset_trig_ctrl(&dsi_ctrl->hw,
 				&dsi_ctrl->host_config.common_config);
 
+	/* Clocks are still voted and any line/TE trigger override is disarmed. */
+	if (READ_ONCE(dsi_ctrl->cmd_dma_blocked)) {
+		if (!dsi_ctrl_drain_cmd_dma_locked(dsi_ctrl, false))
+			WRITE_ONCE(dsi_ctrl->cmd_dma_blocked, false);
+		dsi_ctrl_request_dma_recovery(dsi_ctrl);
+	}
 	mutex_unlock(&dsi_ctrl->ctrl_lock);
 
-	dsi_ctrl_transfer_cleanup(dsi_ctrl);
+	release_rc = dsi_ctrl_release_transfer(dsi_ctrl);
+	return rc ?: release_rc;
 }
 
 static void dsi_ctrl_post_cmd_transfer_work(struct work_struct *work)
@@ -467,7 +548,7 @@ static void dsi_ctrl_post_cmd_transfer_work(struct work_struct *work)
 
 	dsi_ctrl = container_of(work, struct dsi_ctrl, post_cmd_tx_work);
 
-	dsi_ctrl_post_cmd_transfer(dsi_ctrl);
+	dsi_ctrl_post_cmd_transfer(dsi_ctrl, true);
 	dsi_ctrl->post_tx_queued = false;
 }
 
@@ -489,7 +570,7 @@ void dsi_ctrl_flush_cmd_dma_queue(struct dsi_ctrl *dsi_ctrl)
 
 	if (atomic_read(&dsi_ctrl->dma_irq_trig)) {
 		if (cancel_work_sync(&dsi_ctrl->post_cmd_tx_work)) {
-			dsi_ctrl_post_cmd_transfer(dsi_ctrl);
+			dsi_ctrl_post_cmd_transfer(dsi_ctrl, true);
 			dsi_ctrl->post_tx_queued = false;
 		}
 	} else {
@@ -1434,9 +1515,9 @@ static void dsi_kickoff_msg_tx(struct dsi_ctrl *dsi_ctrl,
 
 	if (!(flags & DSI_CTRL_CMD_DEFER_TRIGGER)) {
 		atomic_set(&dsi_ctrl->dma_irq_trig, 0);
+		reinit_completion(&dsi_ctrl->irq_info.cmd_dma_done);
 		dsi_ctrl_enable_status_interrupt(dsi_ctrl,
 					DSI_SINT_CMD_MODE_DMA_DONE, NULL);
-		reinit_completion(&dsi_ctrl->irq_info.cmd_dma_done);
 
 		if (flags & DSI_CTRL_CMD_FETCH_MEMORY) {
 			if (flags & DSI_CTRL_CMD_NON_EMBEDDED_MODE) {
@@ -1759,7 +1840,9 @@ static int dsi_message_rx(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd_de
 		}
 
 		/* Wait for read command transfer success */
-		dsi_ctrl_dma_cmd_wait_for_done(dsi_ctrl);
+		rc = dsi_ctrl_dma_cmd_wait_for_done(dsi_ctrl, false);
+		if (rc)
+			goto error;
 
 		/*
 		 * wait before reading rdbk_data register, if any delay is
@@ -1909,6 +1992,9 @@ static int dsi_disable_ulps(struct dsi_ctrl *dsi_ctrl)
 
 void dsi_ctrl_toggle_error_interrupt_status(struct dsi_ctrl *dsi_ctrl, bool enable)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&dsi_ctrl->irq_info.irq_lock, flags);
 	if (!enable) {
 		dsi_ctrl->hw.ops.enable_error_interrupts(&dsi_ctrl->hw, 0);
 	} else {
@@ -1919,6 +2005,7 @@ void dsi_ctrl_toggle_error_interrupt_status(struct dsi_ctrl *dsi_ctrl, bool enab
 		else
 			dsi_ctrl->hw.ops.enable_error_interrupts(&dsi_ctrl->hw, 0xFF00E0);
 	}
+	spin_unlock_irqrestore(&dsi_ctrl->irq_info.irq_lock, flags);
 }
 
 static int dsi_ctrl_drv_state_init(struct dsi_ctrl *dsi_ctrl)
@@ -2648,6 +2735,15 @@ int dsi_ctrl_timing_setup(struct dsi_ctrl *dsi_ctrl)
 	return rc;
 }
 
+static void dsi_ctrl_restore_status_interrupts(struct dsi_ctrl *ctrl)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctrl->irq_info.irq_lock, flags);
+	ctrl->hw.ops.enable_status_interrupts(&ctrl->hw, ctrl->irq_info.irq_stat_mask);
+	spin_unlock_irqrestore(&ctrl->irq_info.irq_lock, flags);
+}
+
 int dsi_ctrl_setup(struct dsi_ctrl *dsi_ctrl)
 {
 	int rc = 0;
@@ -2664,7 +2760,7 @@ int dsi_ctrl_setup(struct dsi_ctrl *dsi_ctrl)
 	dsi_ctrl->hw.ops.host_setup(&dsi_ctrl->hw,
 				    &dsi_ctrl->host_config.common_config);
 
-	dsi_ctrl->hw.ops.enable_status_interrupts(&dsi_ctrl->hw, 0x0);
+	dsi_ctrl_restore_status_interrupts(dsi_ctrl);
 	dsi_ctrl_toggle_error_interrupt_status(dsi_ctrl, true);
 
 	dsi_ctrl->hw.ops.ctrl_en(&dsi_ctrl->hw, true);
@@ -2776,14 +2872,17 @@ static void dsi_ctrl_handle_error_status(struct dsi_ctrl *dsi_ctrl,
 {
 	struct dsi_event_cb_info cb_info;
 	struct dsi_display *display;
+	unsigned long flags;
 	bool skip_irq_enable = false;
 	bool is_spurious_interrupt = false;
 
+	spin_lock_irqsave(&dsi_ctrl->irq_info.irq_lock, flags);
 	cb_info = dsi_ctrl->irq_info.irq_err_cb;
 
 	/* disable error interrupts */
 	if (dsi_ctrl->hw.ops.error_intr_ctrl)
 		dsi_ctrl->hw.ops.error_intr_ctrl(&dsi_ctrl->hw, false);
+	spin_unlock_irqrestore(&dsi_ctrl->irq_info.irq_lock, flags);
 
 	/* clear error interrupts first */
 	if (dsi_ctrl->hw.ops.clear_error_status)
@@ -2872,8 +2971,11 @@ static void dsi_ctrl_handle_error_status(struct dsi_ctrl *dsi_ctrl,
 	}
 
 	/* enable back DSI interrupts */
-	if (dsi_ctrl->hw.ops.error_intr_ctrl && !skip_irq_enable)
+	if (dsi_ctrl->hw.ops.error_intr_ctrl && !skip_irq_enable) {
+		spin_lock_irqsave(&dsi_ctrl->irq_info.irq_lock, flags);
 		dsi_ctrl->hw.ops.error_intr_ctrl(&dsi_ctrl->hw, true);
+		spin_unlock_irqrestore(&dsi_ctrl->irq_info.irq_lock, flags);
+	}
 }
 
 /**
@@ -2894,21 +2996,31 @@ static irqreturn_t dsi_ctrl_isr(int irq, void *ptr)
 		return IRQ_NONE;
 	dsi_ctrl = ptr;
 
-	/* check status interrupts */
+	/* Serialize status acknowledgment with interrupt mask updates. */
+	spin_lock_irqsave(&dsi_ctrl->irq_info.irq_lock, flags);
 	if (dsi_ctrl->hw.ops.get_interrupt_status)
 		status = dsi_ctrl->hw.ops.get_interrupt_status(&dsi_ctrl->hw);
 
-	/* check error interrupts */
+	/* clear interrupts */
+	if (status && dsi_ctrl->hw.ops.clear_interrupt_status)
+		dsi_ctrl->hw.ops.clear_interrupt_status(&dsi_ctrl->hw,
+				status & ~DSI_DYN_REFRESH_DONE);
+	if (status & DSI_ERROR)
+		WRITE_ONCE(dsi_ctrl->cmd_sync_error, true);
+	if (status & DSI_CMD_MODE_DMA_DONE) {
+		atomic_set(&dsi_ctrl->dma_irq_trig, 1);
+		if (!READ_ONCE(dsi_ctrl->cmd_dma_blocked))
+			dsi_ctrl_disable_status_interrupt_locked(dsi_ctrl,
+					DSI_SINT_CMD_MODE_DMA_DONE);
+	}
+	spin_unlock_irqrestore(&dsi_ctrl->irq_info.irq_lock, flags);
+
 	if (dsi_ctrl->hw.ops.get_error_status)
 		errors = dsi_ctrl->hw.ops.get_error_status(&dsi_ctrl->hw);
 
-	/* clear interrupts */
-	if (dsi_ctrl->hw.ops.clear_interrupt_status)
-		dsi_ctrl->hw.ops.clear_interrupt_status(&dsi_ctrl->hw, 0x0);
-
 	SDE_EVT32_IRQ(dsi_ctrl->cell_index, status, errors);
 
-	/* handle DSI error recovery */
+	/* Latch errors before signaling completion for a synchronous writer. */
 	if (status & DSI_ERROR)
 		dsi_ctrl_handle_error_status(dsi_ctrl, errors);
 
@@ -2924,9 +3036,6 @@ static irqreturn_t dsi_ctrl_isr(int irq, void *ptr)
 		}
 
 		dsi_ctrl->cmd_success_ts =  ktime_get();
-		atomic_set(&dsi_ctrl->dma_irq_trig, 1);
-		dsi_ctrl_disable_status_interrupt(dsi_ctrl,
-					DSI_SINT_CMD_MODE_DMA_DONE);
 		complete_all(&dsi_ctrl->irq_info.cmd_dma_done);
 	}
 
@@ -3081,17 +3190,7 @@ void dsi_ctrl_disable_status_interrupt(struct dsi_ctrl *dsi_ctrl,
 
 	spin_lock_irqsave(&dsi_ctrl->irq_info.irq_lock, flags);
 
-	if (dsi_ctrl->irq_info.irq_stat_refcount[intr_idx])
-		if (--(dsi_ctrl->irq_info.irq_stat_refcount[intr_idx]) == 0) {
-			dsi_ctrl->irq_info.irq_stat_mask &= ~BIT(intr_idx);
-			dsi_ctrl->hw.ops.enable_status_interrupts(&dsi_ctrl->hw,
-					dsi_ctrl->irq_info.irq_stat_mask);
-
-			/* don't need irq if no lines are enabled */
-			if (dsi_ctrl->irq_info.irq_stat_mask == 0 &&
-				dsi_ctrl->irq_info.irq_num != -1)
-				disable_irq_nosync(dsi_ctrl->irq_info.irq_num);
-		}
+	dsi_ctrl_disable_status_interrupt_locked(dsi_ctrl, intr_idx);
 
 	spin_unlock_irqrestore(&dsi_ctrl->irq_info.irq_lock, flags);
 }
@@ -3222,7 +3321,7 @@ int dsi_ctrl_host_init(struct dsi_ctrl *dsi_ctrl, bool skip_op)
 		}
 	}
 
-	dsi_ctrl->hw.ops.enable_status_interrupts(&dsi_ctrl->hw, 0x0);
+	dsi_ctrl_restore_status_interrupts(dsi_ctrl);
 	dsi_ctrl_toggle_error_interrupt_status(dsi_ctrl, true);
 
 	DSI_CTRL_DEBUG(dsi_ctrl, "Host initialization complete, skip op: %d\n",
@@ -3274,15 +3373,26 @@ void dsi_ctrl_set_continuous_clk(struct dsi_ctrl *dsi_ctrl, bool enable)
 
 int dsi_ctrl_soft_reset(struct dsi_ctrl *dsi_ctrl)
 {
+	int rc = 0;
+
 	if (!dsi_ctrl)
 		return -EINVAL;
 
 	mutex_lock(&dsi_ctrl->ctrl_lock);
+	if (dsi_ctrl->cmd_sync_active)
+		WRITE_ONCE(dsi_ctrl->cmd_sync_error, true);
 	dsi_ctrl->hw.ops.soft_reset(&dsi_ctrl->hw);
+	if (READ_ONCE(dsi_ctrl->cmd_dma_blocked) &&
+	    !dsi_ctrl->cmd_sync_active && !READ_ONCE(dsi_ctrl->post_tx_queued)) {
+		rc = dsi_ctrl_drain_cmd_dma_locked(dsi_ctrl, true);
+		if (!rc)
+			WRITE_ONCE(dsi_ctrl->cmd_dma_blocked, false);
+		else
+			DSI_CTRL_ERR(dsi_ctrl, "Command DMA recovery incomplete: %d\n", rc);
+	}
 	mutex_unlock(&dsi_ctrl->ctrl_lock);
 
-	DSI_CTRL_DEBUG(dsi_ctrl, "Soft reset complete\n");
-	return 0;
+	return rc;
 }
 
 int dsi_ctrl_reset(struct dsi_ctrl *dsi_ctrl, int mask)
@@ -3293,6 +3403,8 @@ int dsi_ctrl_reset(struct dsi_ctrl *dsi_ctrl, int mask)
 		return -EINVAL;
 
 	mutex_lock(&dsi_ctrl->ctrl_lock);
+	if (dsi_ctrl->cmd_sync_active)
+		WRITE_ONCE(dsi_ctrl->cmd_sync_error, true);
 	rc = dsi_ctrl->hw.ops.ctrl_reset(&dsi_ctrl->hw, mask);
 	mutex_unlock(&dsi_ctrl->ctrl_lock);
 
@@ -3481,8 +3593,15 @@ int dsi_ctrl_transfer_prepare(struct dsi_ctrl *dsi_ctrl, u32 flags)
 	if (!dsi_ctrl)
 		return -EINVAL;
 
-	if ((flags & DSI_CTRL_CMD_FETCH_MEMORY) && (dsi_ctrl->cmd_len != 0))
+	if ((flags & DSI_CTRL_CMD_FETCH_MEMORY) && (dsi_ctrl->cmd_len != 0)) {
+		if (READ_ONCE(dsi_ctrl->cmd_dma_blocked)) {
+			dsi_ctrl_request_dma_recovery(dsi_ctrl);
+			return -EAGAIN;
+		}
+		if ((flags ^ dsi_ctrl->pending_cmd_flags) & DSI_CTRL_CMD_SYNC)
+			return -EBUSY;
 		return rc;
+	}
 
 	SDE_EVT32(SDE_EVTLOG_FUNC_ENTRY, dsi_ctrl->cell_index, flags);
 
@@ -3510,15 +3629,33 @@ int dsi_ctrl_transfer_prepare(struct dsi_ctrl *dsi_ctrl, u32 flags)
 
 	mutex_lock(&dsi_ctrl->ctrl_lock);
 
+	if ((flags & DSI_CTRL_CMD_SYNC) || READ_ONCE(dsi_ctrl->cmd_dma_blocked)) {
+		rc = dsi_ctrl_drain_cmd_dma_locked(dsi_ctrl, false);
+		if (rc) {
+			if (rc == -ETIMEDOUT || rc == -EIO)
+				WRITE_ONCE(dsi_ctrl->cmd_dma_blocked, true);
+			if (READ_ONCE(dsi_ctrl->cmd_dma_blocked))
+				dsi_ctrl_request_dma_recovery(dsi_ctrl);
+			mutex_unlock(&dsi_ctrl->ctrl_lock);
+			goto error_disable_clks;
+		}
+		WRITE_ONCE(dsi_ctrl->cmd_dma_blocked, false);
+		WRITE_ONCE(dsi_ctrl->cmd_sync_error, false);
+	}
+
 	if (!(flags & DSI_CTRL_CMD_READ))
 		dsi_ctrl_mask_error_status_interrupts(dsi_ctrl, mask, true);
 
 	rc = dsi_ctrl_set_cmd_engine_state(dsi_ctrl, DSI_CTRL_ENGINE_ON, false);
 	if (rc) {
 		DSI_CTRL_ERR(dsi_ctrl, "failed to enable command engine: %d\n", rc);
+		if (!(flags & DSI_CTRL_CMD_READ))
+			dsi_ctrl_mask_error_status_interrupts(dsi_ctrl, mask, false);
 		mutex_unlock(&dsi_ctrl->ctrl_lock);
 		goto error_disable_clks;
 	}
+	if (flags & DSI_CTRL_CMD_SYNC)
+		dsi_ctrl->cmd_sync_active = true;
 
 	mutex_unlock(&dsi_ctrl->ctrl_lock);
 
@@ -3579,33 +3716,7 @@ int dsi_ctrl_cmd_transfer(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd)
 
 void dsi_ctrl_transfer_cleanup(struct dsi_ctrl *dsi_ctrl)
 {
-	int rc = 0;
-	struct dsi_clk_ctrl_info clk_info;
-	u32 mask = BIT(DSI_FIFO_OVERFLOW);
-
-	mutex_lock(&dsi_ctrl->ctrl_lock);
-
-	SDE_EVT32(SDE_EVTLOG_FUNC_ENTRY, dsi_ctrl->cell_index, dsi_ctrl->pending_cmd_flags);
-
-	/* Command engine disable, unmask overflow, remove vote on clocks and gdsc */
-	rc = dsi_ctrl_set_cmd_engine_state(dsi_ctrl, DSI_CTRL_ENGINE_OFF, false);
-	if (rc)
-		DSI_CTRL_ERR(dsi_ctrl, "failed to disable command engine\n");
-
-	if (!(dsi_ctrl->pending_cmd_flags & DSI_CTRL_CMD_READ))
-		dsi_ctrl_mask_error_status_interrupts(dsi_ctrl, mask, false);
-
-	mutex_unlock(&dsi_ctrl->ctrl_lock);
-
-	clk_info.client = DSI_CLK_REQ_DSI_CLIENT;
-	clk_info.clk_type = DSI_ALL_CLKS;
-	clk_info.clk_state = DSI_CLK_OFF;
-
-	rc = dsi_ctrl->clk_cb.dsi_clk_cb(dsi_ctrl->clk_cb.priv, clk_info);
-	if (rc)
-		DSI_CTRL_ERR(dsi_ctrl, "failed to disable clocks\n");
-
-	(void)pm_runtime_put_sync(dsi_ctrl->drm_dev->dev);
+	dsi_ctrl_release_transfer(dsi_ctrl);
 }
 
 /**
@@ -3636,8 +3747,19 @@ void dsi_ctrl_transfer_unprepare(struct dsi_ctrl *dsi_ctrl, u32 flags)
 		queue_work(dsi_ctrl->post_cmd_tx_workq, &dsi_ctrl->post_cmd_tx_work);
 	} else {
 		dsi_ctrl->post_tx_queued = false;
-		dsi_ctrl_post_cmd_transfer(dsi_ctrl);
+		dsi_ctrl_post_cmd_transfer(dsi_ctrl, true);
 	}
+}
+
+int dsi_ctrl_transfer_finish_sync(struct dsi_ctrl *dsi_ctrl, u32 flags,
+		bool triggered)
+{
+	int rc;
+
+	dsi_ctrl->pending_cmd_flags = flags;
+	rc = dsi_ctrl_post_cmd_transfer(dsi_ctrl, triggered);
+	dsi_ctrl->pending_cmd_flags &= ~DSI_CTRL_CMD_SYNC;
+	return rc;
 }
 
 /**
@@ -3654,7 +3776,7 @@ int dsi_ctrl_cmd_tx_trigger(struct dsi_ctrl *dsi_ctrl, u32 flags)
 	u32 v_total = 0, fps = 0, cur_line = 0, mem_latency_us = 100;
 	u32 line_time = 0, schedule_line = 0x1, latency_by_line = 0;
 	struct dsi_mode_info *timing;
-	unsigned long flag;
+	unsigned long flag, deadline;
 
 	if (!dsi_ctrl) {
 		DSI_CTRL_ERR(dsi_ctrl, "Invalid params\n");
@@ -3672,17 +3794,23 @@ int dsi_ctrl_cmd_tx_trigger(struct dsi_ctrl *dsi_ctrl, u32 flags)
 
 	timing = &(dsi_ctrl->host_config.video_timing);
 
-	if (timing &&
-		(dsi_ctrl->host_config.panel_mode == DSI_OP_VIDEO_MODE)) {
+	if (dsi_ctrl->host_config.panel_mode == DSI_OP_VIDEO_MODE) {
 		v_total = timing->v_sync_width + timing->v_back_porch +
 			timing->v_front_porch + timing->v_active;
 		fps = timing->refresh_rate;
 		schedule_line = calculate_schedule_line(dsi_ctrl, flags);
-		line_time = (1000000 / fps) / v_total;
-		latency_by_line = CEIL(mem_latency_us, line_time);
+		if (!v_total || !fps) {
+			mutex_unlock(&dsi_ctrl->ctrl_lock);
+			return -EINVAL;
+		}
+		line_time = max(1U, (1000000 / fps) / v_total);
+		latency_by_line = min(schedule_line, DIV_ROUND_UP(mem_latency_us, line_time));
 	}
 
 	if (!(flags & DSI_CTRL_CMD_BROADCAST_MASTER)) {
+		atomic_set(&dsi_ctrl->dma_irq_trig, 0);
+		reinit_completion(&dsi_ctrl->irq_info.cmd_dma_done);
+		dsi_ctrl_enable_status_interrupt(dsi_ctrl, DSI_SINT_CMD_MODE_DMA_DONE, NULL);
 		dsi_hw_ops.trigger_command_dma(&dsi_ctrl->hw);
 		if (dsi_ctrl->enable_cmd_dma_stats) {
 			u32 reg = dsi_hw_ops.log_line_count(&dsi_ctrl->hw,
@@ -3698,9 +3826,9 @@ int dsi_ctrl_cmd_tx_trigger(struct dsi_ctrl *dsi_ctrl, u32 flags)
 	if ((flags & DSI_CTRL_CMD_BROADCAST) &&
 		(flags & DSI_CTRL_CMD_BROADCAST_MASTER)) {
 		atomic_set(&dsi_ctrl->dma_irq_trig, 0);
+		reinit_completion(&dsi_ctrl->irq_info.cmd_dma_done);
 		dsi_ctrl_enable_status_interrupt(dsi_ctrl,
 					DSI_SINT_CMD_MODE_DMA_DONE, NULL);
-		reinit_completion(&dsi_ctrl->irq_info.cmd_dma_done);
 
 		/* trigger command */
 		if ((dsi_ctrl->host_config.panel_mode == DSI_OP_VIDEO_MODE) &&
@@ -3714,11 +3842,11 @@ int dsi_ctrl_cmd_tx_trigger(struct dsi_ctrl *dsi_ctrl, u32 flags)
 			 * If it is not close to the schedule line, then DMA
 			 * command transfer is triggered.
 			 */
+			deadline = jiffies + msecs_to_jiffies(DSI_CTRL_TX_TO_MS);
 			while (1) {
 				local_irq_save(flag);
-				cur_line =
-				dsi_hw_ops.log_line_count(&dsi_ctrl->hw,
-					dsi_ctrl->cmd_mode);
+				cur_line = dsi_hw_ops.log_line_count(&dsi_ctrl->hw,
+						dsi_ctrl->cmd_mode) & 0xffff;
 				if (cur_line <
 					(schedule_line - latency_by_line) ||
 					cur_line > (schedule_line + 1)) {
@@ -3728,6 +3856,12 @@ int dsi_ctrl_cmd_tx_trigger(struct dsi_ctrl *dsi_ctrl, u32 flags)
 					break;
 				}
 				local_irq_restore(flag);
+				if (time_after_eq(jiffies, deadline)) {
+					dsi_ctrl_disable_status_interrupt(dsi_ctrl,
+							DSI_SINT_CMD_MODE_DMA_DONE);
+					mutex_unlock(&dsi_ctrl->ctrl_lock);
+					return -ETIMEDOUT;
+				}
 				udelay(1000);
 			}
 		} else
@@ -4257,6 +4391,8 @@ u32 dsi_ctrl_collect_misr(struct dsi_ctrl *dsi_ctrl)
 void dsi_ctrl_mask_error_status_interrupts(struct dsi_ctrl *dsi_ctrl, u32 idx,
 		bool mask_enable)
 {
+	unsigned long flags;
+
 	if (!dsi_ctrl || !dsi_ctrl->hw.ops.error_intr_ctrl
 			|| !dsi_ctrl->hw.ops.clear_error_status) {
 		DSI_CTRL_ERR(dsi_ctrl, "Invalid params\n");
@@ -4275,7 +4411,9 @@ void dsi_ctrl_mask_error_status_interrupts(struct dsi_ctrl *dsi_ctrl, u32 idx,
 		 * masking.
 		 */
 
+		spin_lock_irqsave(&dsi_ctrl->irq_info.irq_lock, flags);
 		dsi_ctrl->hw.ops.error_intr_ctrl(&dsi_ctrl->hw, !mask_enable);
+		spin_unlock_irqrestore(&dsi_ctrl->irq_info.irq_lock, flags);
 		dsi_ctrl->hw.ops.clear_error_status(&dsi_ctrl->hw,
 					DSI_ERROR_INTERRUPT_COUNT);
 	} else {
@@ -4315,6 +4453,7 @@ void dsi_ctrl_irq_update(struct dsi_ctrl *dsi_ctrl, bool enable)
  */
 int dsi_ctrl_wait4dynamic_refresh_done(struct dsi_ctrl *ctrl)
 {
+	unsigned long flags;
 	int rc = 0;
 
 	if (!ctrl)
@@ -4322,8 +4461,14 @@ int dsi_ctrl_wait4dynamic_refresh_done(struct dsi_ctrl *ctrl)
 
 	mutex_lock(&ctrl->ctrl_lock);
 
-	if (ctrl->hw.ops.wait4dynamic_refresh_done)
+	if (ctrl->hw.ops.wait4dynamic_refresh_done) {
 		rc = ctrl->hw.ops.wait4dynamic_refresh_done(&ctrl->hw);
+		if (!rc) {
+			spin_lock_irqsave(&ctrl->irq_info.irq_lock, flags);
+			ctrl->hw.ops.clear_interrupt_status(&ctrl->hw, DSI_DYN_REFRESH_DONE);
+			spin_unlock_irqrestore(&ctrl->irq_info.irq_lock, flags);
+		}
+	}
 
 	mutex_unlock(&ctrl->ctrl_lock);
 	return rc;

@@ -561,19 +561,27 @@ out:
 }
 
 static int dsi_panel_mot_tx_cmd_set(struct dsi_panel *panel,
-				   struct dsi_panel_cmd_set *set)
+				   struct dsi_panel_cmd_set *set, bool sync)
 {
-	struct dsi_cmd_desc *cmd;
+	struct dsi_cmd_desc packet, *cmd;
 	int i, rc;
 
 	if (!set->cmds || !set->count)
 		return -EOPNOTSUPP;
+	if (sync && (set->cmds[set->count - 1].msg.flags &
+			MIPI_DSI_MSG_BATCH_COMMAND))
+		return -EINVAL;
 	for (i = 0; i < set->count; i++) {
 		cmd = &set->cmds[i];
+		if (sync) {
+			packet = *cmd;
+			cmd = &packet;
+		}
 		cmd->ctrl_flags = 0;
 		if (set->state == DSI_CMD_SET_STATE_LP)
 			cmd->msg.flags |= MIPI_DSI_MSG_USE_LPM;
-		rc = dsi_host_transfer_sub(panel->host, cmd);
+		rc = sync ? dsi_host_transfer_sync(panel->host, cmd) :
+			dsi_host_transfer_sub(panel->host, cmd);
 		if (rc < 0)
 			return rc;
 		if (cmd->post_wait_ms)
@@ -595,17 +603,16 @@ static int dsi_panel_mot_set_local_hbm(struct dsi_panel *panel,
 
 	if (!lhbm->enable || value == 1)
 		return 0;
-	if (!lhbm->dbv_level)
+	if (!lhbm->dbv_valid)
 		lhbm->dbv_level = panel->bl_config.bl_level;
+	if (lhbm->dbv_level > min_t(u32, U16_MAX, panel->bl_config.bl_max_level))
+		return -ERANGE;
 	if (value == 2) {
 		bl_num = lhbm->bl_num;
 		if (!bl_num)
 			bl_num = max_t(u32, 1,
 				panel->bl_config.bl_max_level / (lhbm->alpha_size - 1));
 		alpha_level = lhbm->dbv_level / bl_num;
-		if (alpha_level >= lhbm->alpha_size)
-			return -ERANGE;
-		alpha = lhbm->alpha[alpha_level];
 	}
 	for (i = 0; i < set->count; i++) {
 		cmd = &set->cmds[i];
@@ -622,6 +629,11 @@ static int dsi_panel_mot_set_local_hbm(struct dsi_panel *panel,
 				payload[3] = lhbm->dbv_level >> 8;
 				payload[4] = lhbm->dbv_level;
 			} else {
+				if (alpha_level >= lhbm->alpha_size)
+					return -ERANGE;
+				alpha = lhbm->alpha[alpha_level];
+				if (alpha > U16_MAX || lhbm->dc_hybird_threshold >= U16_MAX)
+					return -ERANGE;
 				payload[1] = alpha >> 8;
 				payload[2] = alpha;
 				if (lhbm->dc_hybird_threshold) {
@@ -642,89 +654,118 @@ static int dsi_panel_mot_set_local_hbm(struct dsi_panel *panel,
 	return value == 2 ? -ENOENT : 0;
 }
 
-static int dsi_panel_mot_wait_for_fps(struct dsi_panel *panel)
+static bool dsi_panel_mot_hbm_fps_allowed(struct dsi_panel *panel)
+{
+	struct dsi_panel_lhbm_config *lhbm = &panel->lhbm_config;
+	struct dsi_display_mode *mode = READ_ONCE(panel->cur_mode);
+	u32 fps, i;
+
+	if (!lhbm->lhbm_wait_for_fps_valid || !lhbm->lhbm_wait_for_fps_count)
+		return true;
+	if (!mode)
+		return false;
+
+	fps = READ_ONCE(mode->timing.refresh_rate);
+	for (i = 0; i < lhbm->lhbm_not_allowed_fps_list_len; i++)
+		if (fps == lhbm->lhbm_not_allowed_fps_list[i])
+			return false;
+
+	return true;
+}
+
+int dsi_panel_mot_wait_for_fps(struct dsi_panel *panel)
 {
 	struct dsi_panel_lhbm_config *lhbm = &panel->lhbm_config;
 	u32 remaining = lhbm->lhbm_wait_for_fps_count;
 	u32 interval = lhbm->lhbm_wait_for_fps_interval ?: 1;
-	u32 fps, i;
-	bool forbidden;
 
 	if (!lhbm->lhbm_wait_for_fps_valid || !remaining)
 		return 0;
 	while (remaining) {
-		if (!panel->cur_mode)
-			return -ENODEV;
-		fps = READ_ONCE(panel->cur_mode->timing.refresh_rate);
-		forbidden = false;
-		for (i = 0; i < lhbm->lhbm_not_allowed_fps_list_len; i++)
-			if (fps == lhbm->lhbm_not_allowed_fps_list[i]) {
-				forbidden = true;
-				break;
-			}
-		if (!forbidden)
+		if (dsi_panel_mot_hbm_fps_allowed(panel))
 			return 0;
 		interval = min(interval, remaining);
 		usleep_range(interval * 1000, interval * 1000 + 10);
 		remaining -= interval;
 	}
-	return -ETIMEDOUT;
+	return dsi_panel_mot_hbm_fps_allowed(panel) ? 0 : -ETIMEDOUT;
 }
 
-int dsi_panel_set_param(struct dsi_panel *panel,
-			struct msm_param_info *param_info)
+static int dsi_panel_apply_backlight(struct dsi_panel *panel, u32 bl_lvl);
+
+static int dsi_panel_set_param_locked(struct dsi_panel *panel,
+				      struct msm_param_info *param_info)
 {
+	struct dsi_panel_lhbm_config *lhbm = &panel->lhbm_config;
 	struct dsi_panel_mot_param *param;
 	struct dsi_panel_cmd_set *set;
-	int rc = 0;
+	bool hbm = param_info->param_idx == PARAM_HBM_ID;
+	bool sync = hbm && (panel->panel_hbm_fod || lhbm->enable);
+	int rc;
 
-	if (!panel || !param_info ||
-	    (unsigned int)param_info->param_idx >= PARAM_ID_NUM ||
-	    param_info->value < 0)
-		return -EINVAL;
-	if (param_info->param_idx == PARAM_HBM_ID &&
-	    param_info->value == 2) {
-		rc = dsi_panel_mot_wait_for_fps(panel);
+	lockdep_assert_held(&panel->panel_lock);
+	param = &panel->param_cmds[param_info->param_idx];
+	if (!param->supported)
+		return -EOPNOTSUPP;
+	if (param_info->value >= param->val_max)
+		return -ERANGE;
+	if (!panel->panel_initialized || !panel->host || !panel->panel_send_cmd)
+		return -ENODEV;
+	if (sync && (lhbm->quiescing || atomic_read(&panel->esd_recovery_pending))) {
+		lhbm->applied_valid = false;
+		return -EAGAIN;
+	}
+	if (sync && param_info->value == 2 &&
+	    (lhbm->power_uncertain || !dsi_panel_mot_hbm_fps_allowed(panel)))
+		return -EAGAIN;
+
+	if (param->value == param_info->value && (!sync || lhbm->applied_valid)) {
+		if (sync && !param->value && lhbm->restore_pending)
+			return dsi_panel_apply_backlight(panel, lhbm->dbv_level);
+		return 0;
+	}
+
+	set = &param->commands[param_info->value];
+	if (hbm) {
+		rc = dsi_panel_mot_set_local_hbm(panel, set, param_info->value);
 		if (rc)
 			return rc;
 	}
-	mutex_lock(&panel->panel_lock);
-	param = &panel->param_cmds[param_info->param_idx];
-	if (!param->supported) {
-		rc = -EOPNOTSUPP;
-		goto out;
+	if (sync) {
+		lhbm->applied_valid = false;
+		lhbm->restore_pending = !param_info->value;
+		/* A partially delivered enable must still be paired with OFF. */
+		if (param_info->value)
+			lhbm->off_needed = true;
 	}
-	if (param_info->value >= param->val_max) {
-		rc = -ERANGE;
-		goto out;
+	rc = dsi_panel_mot_tx_cmd_set(panel, set, sync);
+	if (rc) {
+		if (sync && lhbm->restore_pending)
+			dsi_host_restore_result(panel->host, rc);
+		return rc;
 	}
-	if (!panel->panel_initialized || !panel->host || !panel->panel_send_cmd) {
-		rc = -ENODEV;
-		goto out;
-	}
-	if (param->value == param_info->value)
-		goto out;
-	set = &param->commands[param_info->value];
-	if (param_info->param_idx == PARAM_HBM_ID) {
-		rc = dsi_panel_mot_set_local_hbm(panel, set,
-					  param_info->value);
-		if (rc)
-			goto out;
-	}
-	rc = dsi_panel_mot_tx_cmd_set(panel, set);
-	if (rc)
-		goto out;
 	param->value = param_info->value;
-	if (param_info->param_idx == PARAM_HBM_ID &&
-	    param_info->value == 0) {
-		rc = dsi_panel_set_backlight(panel,
-					 panel->lhbm_config.dbv_level);
-		if (rc)
-			goto out;
+	if (sync) {
+		lhbm->applied_valid = true;
+		lhbm->off_needed = !!param->value;
 	}
+	if (hbm && !param->value)
+		return dsi_panel_apply_backlight(panel, lhbm->dbv_level);
 	if (param_info->param_idx == PARAM_DC_ID)
 		panel->dc_state = param_info->value;
-out:
+	return 0;
+}
+
+int dsi_panel_set_param(struct dsi_panel *panel, struct msm_param_info *param_info)
+{
+	int rc;
+
+	if (!panel || !param_info ||
+	    (unsigned int)param_info->param_idx >= PARAM_ID_NUM || param_info->value < 0)
+		return -EINVAL;
+
+	mutex_lock(&panel->panel_lock);
+	rc = dsi_panel_set_param_locked(panel, param_info);
 	mutex_unlock(&panel->panel_lock);
 	return rc;
 }
@@ -801,23 +842,46 @@ static int dsi_panel_wled_register(struct dsi_panel *panel,
 	return 0;
 }
 
-static int dsi_panel_update_backlight(struct dsi_panel *panel,
-	u32 bl_lvl)
+static int dsi_panel_write_brightness(struct mipi_dsi_device *dsi, u16 level,
+		bool sync)
+{
+	u8 payload[] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, level & 0xff, level >> 8 };
+	struct dsi_cmd_desc cmd = {
+		.msg = {
+			.channel = dsi->channel,
+			.type = MIPI_DSI_DCS_LONG_WRITE,
+			.tx_buf = payload,
+			.tx_len = sizeof(payload),
+		},
+	};
+
+	if (!sync)
+		return mipi_dsi_dcs_set_display_brightness(dsi, level);
+	if (dsi->mode_flags & MIPI_DSI_MODE_LPM)
+		cmd.msg.flags |= MIPI_DSI_MSG_USE_LPM;
+	return dsi_host_transfer_sync(dsi->host, &cmd);
+}
+
+static int dsi_panel_update_backlight(struct dsi_panel *panel, u32 bl_lvl,
+		bool sync)
 {
 	int rc = 0;
 	unsigned long mode_flags = 0;
 	struct mipi_dsi_device *dsi = NULL;
 	struct dsi_backlight_config *bl = &panel->bl_config;
+	u32 requested = bl_lvl;
 	bool first_positive;
 
-	if (!panel || (bl_lvl > 0xffff)) {
+	if (bl_lvl > U16_MAX) {
 		DSI_ERR("invalid params\n");
 		return -EINVAL;
 	}
 
 	dsi = &panel->mipi_device;
 	first_positive = !bl->brightness_updated && bl_lvl;
-	bl->brightness_updated = bl_lvl;
+	if (bl->bl_double_write && (panel->panel_hbm_fod || panel->lhbm_config.enable) &&
+	    (first_positive || !bl_lvl))
+		sync = true;
 	if (unlikely(panel->bl_config.lp_mode)) {
 		mode_flags = dsi->mode_flags;
 		dsi->mode_flags |= MIPI_DSI_MODE_LPM;
@@ -828,11 +892,13 @@ static int dsi_panel_update_backlight(struct dsi_panel *panel,
 	if (bl->bl_2bytes_enable)
 		bl_lvl = (((bl_lvl & 0xff) << 8) | (bl_lvl >> 8));
 
-	rc = mipi_dsi_dcs_set_display_brightness(dsi, bl_lvl);
-	if (rc >= 0 && bl->bl_double_write && first_positive)
-		rc = mipi_dsi_dcs_set_display_brightness(dsi, bl_lvl);
+	rc = dsi_panel_write_brightness(dsi, bl_lvl, sync);
+	if (bl->bl_double_write && first_positive)
+		rc = dsi_panel_write_brightness(dsi, bl_lvl, sync);
 	if (rc < 0)
-		DSI_ERR("failed to update dcs backlight:%d\n", bl_lvl);
+		DSI_ERR("failed to update dcs backlight:%d rc=%d\n", requested, rc);
+	else
+		bl->brightness_updated = requested;
 
 	if (unlikely(panel->bl_config.lp_mode))
 		dsi->mode_flags = mode_flags;
@@ -891,15 +957,11 @@ error:
 	return rc;
 }
 
-int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
+static int dsi_panel_apply_backlight(struct dsi_panel *panel, u32 bl_lvl)
 {
 	int rc = 0;
 	struct dsi_backlight_config *bl = &panel->bl_config;
-
-	panel->lhbm_config.dbv_level = bl_lvl;
-	if (panel->param_cmds[PARAM_HBM_ID].supported &&
-	    panel->param_cmds[PARAM_HBM_ID].value != 0)
-		return 0;
+	struct dsi_panel_lhbm_config *lhbm = &panel->lhbm_config;
 
 	if (panel->host_config.ext_bridge_mode)
 		return 0;
@@ -910,7 +972,7 @@ int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 		rc = backlight_device_set_brightness(bl->raw_bd, bl_lvl);
 		break;
 	case DSI_BACKLIGHT_DCS:
-		rc = dsi_panel_update_backlight(panel, bl_lvl);
+		rc = dsi_panel_update_backlight(panel, bl_lvl, lhbm->restore_pending);
 		break;
 	case DSI_BACKLIGHT_EXTERNAL:
 		break;
@@ -922,7 +984,30 @@ int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 		rc = -ENOTSUPP;
 	}
 
+	if (lhbm->restore_pending) {
+		if (!rc)
+			lhbm->restore_pending = false;
+		dsi_host_restore_result(panel->host, rc);
+	}
 	return rc;
+}
+
+int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
+{
+	struct dsi_panel_lhbm_config *lhbm = &panel->lhbm_config;
+	struct msm_param_info off = { .param_idx = PARAM_HBM_ID };
+
+	lhbm->dbv_level = bl_lvl;
+	lhbm->dbv_valid = true;
+	if (lhbm->restore_pending && !lhbm->applied_valid)
+		return dsi_panel_set_param_locked(panel, &off);
+	if (lhbm->off_needed)
+		return 0;
+	if (panel->param_cmds[PARAM_HBM_ID].supported &&
+	    panel->param_cmds[PARAM_HBM_ID].value != 0)
+		return 0;
+
+	return dsi_panel_apply_backlight(panel, bl_lvl);
 }
 
 static u32 dsi_panel_get_brightness(struct dsi_backlight_config *bl)
@@ -5283,6 +5368,30 @@ error:
 	return rc;
 }
 
+static int dsi_panel_exit_hbm_locked(struct dsi_panel *panel)
+{
+	struct msm_param_info off = { .param_idx = PARAM_HBM_ID };
+
+	if (panel->lhbm_config.off_needed || panel->lhbm_config.restore_pending)
+		return dsi_panel_set_param_locked(panel, &off);
+	return 0;
+}
+
+int dsi_panel_quiesce_hbm(struct dsi_panel *panel, bool switching)
+{
+	struct dsi_panel_lhbm_config *lhbm = &panel->lhbm_config;
+	int rc = 0;
+
+	mutex_lock(&panel->panel_lock);
+	if (!switching && !lhbm->quiescing && panel->panel_initialized &&
+	    !atomic_read(&panel->esd_recovery_pending))
+		rc = dsi_panel_exit_hbm_locked(panel);
+	lhbm->quiescing = true;
+	lhbm->applied_valid = false;
+	mutex_unlock(&panel->panel_lock);
+	return rc;
+}
+
 int dsi_panel_set_lp1(struct dsi_panel *panel)
 {
 	int rc = 0;
@@ -5295,6 +5404,11 @@ int dsi_panel_set_lp1(struct dsi_panel *panel)
 	mutex_lock(&panel->panel_lock);
 	if (!panel->panel_initialized)
 		goto exit;
+	if (panel->power_mode != SDE_MODE_DPMS_LP1 || panel->lhbm_config.power_uncertain) {
+		rc = dsi_panel_exit_hbm_locked(panel);
+		if (rc)
+			goto exit;
+	}
 
 	/*
 	 * Consider LP1->LP2->LP1.
@@ -5312,6 +5426,11 @@ int dsi_panel_set_lp1(struct dsi_panel *panel)
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_LP1 cmd, rc=%d\n",
 		       panel->name, rc);
 exit:
+	panel->lhbm_config.power_uncertain = rc != 0;
+	if (rc || panel->power_mode != SDE_MODE_DPMS_LP1)
+		panel->lhbm_config.applied_valid = false;
+	if (!rc)
+		panel->power_mode = SDE_MODE_DPMS_LP1;
 	mutex_unlock(&panel->panel_lock);
 	return rc;
 }
@@ -5328,12 +5447,22 @@ int dsi_panel_set_lp2(struct dsi_panel *panel)
 	mutex_lock(&panel->panel_lock);
 	if (!panel->panel_initialized)
 		goto exit;
+	if (panel->power_mode != SDE_MODE_DPMS_LP2 || panel->lhbm_config.power_uncertain) {
+		rc = dsi_panel_exit_hbm_locked(panel);
+		if (rc)
+			goto exit;
+	}
 
 	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_LP2);
 	if (rc)
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_LP2 cmd, rc=%d\n",
 		       panel->name, rc);
 exit:
+	panel->lhbm_config.power_uncertain = rc != 0;
+	if (rc || panel->power_mode != SDE_MODE_DPMS_LP2)
+		panel->lhbm_config.applied_valid = false;
+	if (!rc)
+		panel->power_mode = SDE_MODE_DPMS_LP2;
 	mutex_unlock(&panel->panel_lock);
 	return rc;
 }
@@ -5348,7 +5477,10 @@ int dsi_panel_set_nolp(struct dsi_panel *panel)
 	}
 
 	mutex_lock(&panel->panel_lock);
-	if (!panel->panel_initialized)
+	if (!panel->panel_initialized ||
+	    (panel->power_mode != SDE_MODE_DPMS_LP1 &&
+	     panel->power_mode != SDE_MODE_DPMS_LP2 &&
+	     !panel->lhbm_config.power_uncertain))
 		goto exit;
 
 	/*
@@ -5364,6 +5496,11 @@ int dsi_panel_set_nolp(struct dsi_panel *panel)
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_NOLP cmd, rc=%d\n",
 		       panel->name, rc);
 exit:
+	panel->lhbm_config.power_uncertain = rc != 0;
+	if (rc || panel->power_mode != SDE_MODE_DPMS_ON)
+		panel->lhbm_config.applied_valid = false;
+	if (!rc)
+		panel->power_mode = SDE_MODE_DPMS_ON;
 	mutex_unlock(&panel->panel_lock);
 	return rc;
 }
@@ -5736,6 +5873,9 @@ int dsi_panel_enable(struct dsi_panel *panel)
 	}
 	panel->panel_initialized = true;
 	panel->panel_send_cmd = true;
+	panel->power_mode = SDE_MODE_DPMS_ON;
+	panel->lhbm_config.power_uncertain = false;
+	panel->lhbm_config.applied_valid = false;
 	for (i = 0; i < PARAM_ID_NUM; i++)
 		panel->param_cmds[i].value =
 			panel->param_cmds[i].default_value;
@@ -5769,7 +5909,7 @@ int dsi_panel_post_enable(struct dsi_panel *panel)
 	}
 	if (panel->panel_hbm_dim_off)
 		rc = dsi_panel_mot_tx_cmd_set(panel,
-					  &panel->hbm_dim_off_cmd);
+					  &panel->hbm_dim_off_cmd, false);
 error:
 	mutex_unlock(&panel->panel_lock);
 	return rc;
@@ -5836,8 +5976,14 @@ int dsi_panel_disable(struct dsi_panel *panel)
 			rc = 0;
 		}
 	}
+	/* A full ESD power cycle retires HBM. Restore the requested DBV after ON. */
+	panel->lhbm_config.restore_pending = atomic_read(&panel->esd_recovery_pending) &&
+		(panel->lhbm_config.off_needed || panel->lhbm_config.restore_pending);
+	panel->lhbm_config.off_needed = false;
+	panel->bl_config.brightness_updated = 0;
 	panel->panel_initialized = false;
 	panel->panel_send_cmd = false;
+	panel->lhbm_config.applied_valid = false;
 	panel->power_mode = SDE_MODE_DPMS_OFF;
 
 	mutex_unlock(&panel->panel_lock);

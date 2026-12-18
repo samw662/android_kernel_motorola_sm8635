@@ -18,6 +18,7 @@
 #include "sde_dsc_helper.h"
 #include "sde_vdc_helper.h"
 
+#define DSI_INT_CTRL_ENABLE_MASK          0xaaaaaaaa
 #define MMSS_MISC_CLAMP_REG_OFF           0x0014
 #define DSI_CTRL_DYNAMIC_FORCE_ON         (0x23F|BIT(8)|BIT(9)|BIT(11)|BIT(21))
 #define DSI_CTRL_CMD_MISR_ENABLE          BIT(28)
@@ -1182,7 +1183,8 @@ void dsi_ctrl_hw_cmn_clear_interrupt_status(struct dsi_ctrl_hw *ctrl, u32 ints)
 {
 	u32 reg = 0;
 
-	reg = DSI_R32(ctrl, DSI_INT_CTRL);
+	/* W1C only the sampled events. Other latches may have just asserted. */
+	reg = DSI_R32(ctrl, DSI_INT_CTRL) & DSI_INT_CTRL_ENABLE_MASK;
 
 	if (ints & DSI_CMD_MODE_DMA_DONE)
 		reg |= BIT(0);
@@ -1202,13 +1204,6 @@ void dsi_ctrl_hw_cmn_clear_interrupt_status(struct dsi_ctrl_hw *ctrl, u32 ints)
 		reg |= BIT(28);
 	if (ints & DSI_DESKEW_DONE)
 		reg |= BIT(30);
-
-	/*
-	 * Do not clear error status. It will be cleared as part of error handler function.
-	 * Do not clear dynamic refresh done status. It will be cleared as part of
-	 * wait4dynamic_refresh_done() function.
-	 */
-	reg &= ~(BIT(24) | BIT(28));
 
 	DSI_W32(ctrl, DSI_INT_CTRL, reg);
 
@@ -1469,7 +1464,7 @@ void dsi_ctrl_hw_cmn_enable_error_interrupts(struct dsi_ctrl_hw *ctrl,
 	reg = DSI_R32(ctrl, DSI_STATUS);
 	DSI_W32(ctrl, DSI_STATUS, reg | dsi_status_error);
 
-	int_ctrl = DSI_R32(ctrl, DSI_INT_CTRL);
+	int_ctrl = DSI_R32(ctrl, DSI_INT_CTRL) & DSI_INT_CTRL_ENABLE_MASK;
 	if (errors)
 		int_ctrl |= BIT(25);
 	else
@@ -1479,9 +1474,6 @@ void dsi_ctrl_hw_cmn_enable_error_interrupts(struct dsi_ctrl_hw *ctrl,
 		int_ctrl &= ~BIT(25);
 		goto dsi_write;
 	}
-
-	/* Do not clear interrupt status */
-	int_ctrl &= 0xAAEEAAFE;
 
 	if (errors & DSI_RDBK_SINGLE_ECC_ERR)
 		int_mask0 &= ~BIT(0);
@@ -1838,10 +1830,9 @@ void dsi_ctrl_hw_cmn_mask_error_intr(struct dsi_ctrl_hw *ctrl, u32 idx, bool en)
 void dsi_ctrl_hw_cmn_error_intr_ctrl(struct dsi_ctrl_hw *ctrl, bool en)
 {
 	u32 reg = 0;
-	u32 dsi_total_mask = 0x2222AA02;
 
 	reg = DSI_R32(ctrl, DSI_INT_CTRL);
-	reg &= dsi_total_mask;
+	reg &= DSI_INT_CTRL_ENABLE_MASK;
 
 	if (en)
 		reg |= (BIT(24) | BIT(25));
@@ -1885,6 +1876,26 @@ int dsi_ctrl_hw_cmn_wait_for_cmd_mode_mdp_idle(struct dsi_ctrl_hw *ctrl)
 	return rc;
 }
 
+int dsi_ctrl_hw_cmn_wait_for_cmd_dma_idle(struct dsi_ctrl_hw *ctrl)
+{
+	const u32 cmd_mode_dma_busy = BIT(1);
+	u32 status;
+
+	return DSI_READ_POLL_TIMEOUT(ctrl, DSI_STATUS, status,
+			!(status & cmd_mode_dma_busy), 10, 5000);
+}
+
+int dsi_ctrl_hw_cmn_ack_cmd_dma_done(struct dsi_ctrl_hw *ctrl)
+{
+	const u32 dma_done = BIT(0);
+	/* Status is W1C on even bits. Preserve enable masks on odd bits. */
+	u32 status = DSI_R32(ctrl, DSI_INT_CTRL);
+
+	DSI_W32(ctrl, DSI_INT_CTRL, (status & DSI_INT_CTRL_ENABLE_MASK) | dma_done);
+	wmb(); /* Order the acknowledge before reading the completion latch. */
+	return (DSI_R32(ctrl, DSI_INT_CTRL) & dma_done) ? -EIO : 0;
+}
+
 void dsi_ctrl_hw_cmn_hs_req_sel(struct dsi_ctrl_hw *ctrl, bool sel_phy)
 {
 	u32 reg = 0;
@@ -1924,11 +1935,6 @@ int dsi_ctrl_hw_cmn_wait4dynamic_refresh_done(struct dsi_ctrl_hw *ctrl)
 		DSI_CTRL_HW_ERR(ctrl, "wait4dynamic refresh timedout %d\n", rc);
 		return rc;
 	}
-
-	/* ack dynamic refresh done status */
-	reg = DSI_R32(ctrl, DSI_INT_CTRL);
-	reg |= dyn_refresh_done;
-	DSI_W32(ctrl, DSI_INT_CTRL, reg);
 
 	return 0;
 }

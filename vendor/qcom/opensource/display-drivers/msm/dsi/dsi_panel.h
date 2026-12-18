@@ -109,6 +109,10 @@ struct dsi_panel_mot_param {
 
 struct dsi_panel_lhbm_config {
 	bool enable;
+	/* HBM param value confirmed by DSI, protected by panel_lock. */
+	bool applied_valid;
+	bool off_needed;
+	bool power_uncertain;
 	u32 dc_hybird_threshold;
 	u32 dbv_level;
 	u32 alpha_reg;
@@ -116,6 +120,9 @@ struct dsi_panel_lhbm_config {
 	u32 *alpha;
 	u32 bl_num;
 	bool lhbm_wait_for_fps_valid;
+	bool dbv_valid;
+	bool restore_pending;
+	bool quiescing;
 	u32 lhbm_wait_for_fps_count;
 	u32 lhbm_wait_for_fps_interval;
 	u32 *lhbm_not_allowed_fps_list;
@@ -420,6 +427,8 @@ int dsi_panel_enable(struct dsi_panel *panel);
 int dsi_panel_dfps_send_cmd(struct dsi_panel *panel,
 			    struct dsi_display_mode *mode);
 
+int dsi_panel_quiesce_hbm(struct dsi_panel *panel, bool switching);
+int dsi_panel_mot_wait_for_fps(struct dsi_panel *panel);
 int dsi_panel_set_param(struct dsi_panel *panel,
 			struct msm_param_info *param_info);
 
