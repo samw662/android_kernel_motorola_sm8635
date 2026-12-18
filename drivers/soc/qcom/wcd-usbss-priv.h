@@ -27,7 +27,6 @@ struct wcd_usbss_ctxt {
 	struct notifier_block ucsi_nb;
 	atomic_t usbc_mode;
 	struct work_struct usbc_analog_work;
-	struct blocking_notifier_head wcd_usbss_notifier;
 	struct mutex notification_lock;
 	struct regulator_bulk_data supplies[WCD_USBSS_SUPPLY_MAX];
 	struct pinctrl *rst_pins;
@@ -52,7 +51,11 @@ struct wcd_usbss_ctxt {
 	struct nvmem_cell *nvmem_cell;
 	bool suspended;
 	bool defer_writes;
-	int req_state;
+	u8 pending_sdam;
+	unsigned int wake_users;
+	bool sdam_registered;
+	bool sdam_wake_enabled;
+	bool wake_initialized;
 };
 
 extern struct regmap *wcd_usbss_regmap_init(struct device *dev,
