@@ -2238,7 +2238,7 @@ static int __wlan_hdd_cfg80211_resume_wlan(struct wiphy *wiphy)
 	QDF_STATUS status = QDF_STATUS_SUCCESS;
 	struct hdd_adapter *adapter;
 	struct wlan_objmgr_vdev *vdev;
-	int exit_code;
+	int exit_code, resume_err;
 
 	hdd_enter();
 
@@ -2267,10 +2267,14 @@ static int __wlan_hdd_cfg80211_resume_wlan(struct wiphy *wiphy)
 		goto exit_with_code;
 	}
 
-	status = hdd_resume_wlan();
-	if (status != QDF_STATUS_SUCCESS) {
-		exit_code = 0;
-		goto exit_with_code;
+	resume_err = hdd_resume_wlan();
+	if (resume_err) {
+		hdd_err("WLAN resume failed: %d", resume_err);
+		/* Shutdown owns thread and component recovery during SSR. */
+		if (cds_is_driver_recovering() || cds_is_driver_in_bad_state()) {
+			exit_code = 0;
+			goto exit_with_code;
+		}
 	}
 	/* Resume control path scheduler */
 	if (hdd_ctx->is_scheduler_suspended) {
@@ -2284,10 +2288,9 @@ static int __wlan_hdd_cfg80211_resume_wlan(struct wiphy *wiphy)
 	/* Unpause NS no matter of the return value of pmo_resume */
 	hdd_unpause_ns(hdd_ctx);
 
-	if (status != QDF_STATUS_SUCCESS) {
-		exit_code = 0;
-		goto exit_with_code;
-	}
+	if (QDF_IS_STATUS_ERROR(status))
+		hdd_err("PMO component resume failed: %d", status);
+
 	/* Resume tlshim Rx thread */
 	if (ucfg_dp_is_rx_common_thread_enabled(hdd_ctx->psoc))
 		wlan_hdd_rx_thread_resume(hdd_ctx);
@@ -2309,7 +2312,10 @@ static int __wlan_hdd_cfg80211_resume_wlan(struct wiphy *wiphy)
 	}
 
 	ucfg_pmo_notify_system_resume(hdd_ctx->psoc);
-	wlan_hdd_resume_pmo_twt(hdd_ctx);
+	if (!resume_err && QDF_IS_STATUS_SUCCESS(status)) {
+		wlan_hdd_resume_pmo_twt(hdd_ctx);
+		hdd_ctx->suspend_resume_stats.resumes++;
+	}
 
 	qdf_mtrace(QDF_MODULE_ID_HDD, QDF_MODULE_ID_HDD,
 		   TRACE_CODE_HDD_CFG80211_RESUME_WLAN,
@@ -2317,7 +2323,6 @@ static int __wlan_hdd_cfg80211_resume_wlan(struct wiphy *wiphy)
 
 	hdd_ctx->is_wiphy_suspended = false;
 
-	hdd_ctx->suspend_resume_stats.resumes++;
 	exit_code = 0;
 
 exit_with_code:
@@ -2422,6 +2427,7 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
 	mac_handle_t mac_handle;
 	struct wlan_objmgr_vdev *vdev;
 	enum pmo_suspend_mode mode;
+	bool wlan_suspend_attempted = false;
 	int rc;
 	wlan_net_dev_ref_dbgid dbgid = NET_DEV_HOLD_CFG80211_SUSPEND_WLAN;
 	struct hdd_ap_ctx *ap_ctx;
@@ -2639,6 +2645,7 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
 		   TRACE_CODE_HDD_CFG80211_SUSPEND_WLAN,
 		   NO_SESSION, hdd_ctx->is_wiphy_suspended);
 
+	wlan_suspend_attempted = true;
 	if (hdd_suspend_wlan() < 0) {
 		hdd_err("Failed to suspend WLAN");
 		goto resume_dp_thread;
@@ -2673,7 +2680,10 @@ resume_ol_rx:
 	scheduler_resume();
 	hdd_ctx->is_scheduler_suspended = false;
 resume_tx:
-	hdd_resume_wlan();
+	if (wlan_suspend_attempted)
+		hdd_resume_wlan();
+	else if (!cds_is_driver_recovering() && !cds_is_driver_in_bad_state())
+		ucfg_ipa_resume(hdd_ctx->pdev);
 resume_all_components:
 	ucfg_pmo_resume_all_components(hdd_ctx->psoc, QDF_SYSTEM_SUSPEND);
 	hdd_unpause_ns(hdd_ctx);

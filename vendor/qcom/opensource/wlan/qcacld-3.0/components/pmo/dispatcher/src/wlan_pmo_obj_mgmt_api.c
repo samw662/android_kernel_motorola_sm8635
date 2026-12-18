@@ -555,6 +555,7 @@ QDF_STATUS pmo_resume_all_components(struct wlan_objmgr_psoc *psoc,
 				     enum qdf_suspend_type suspend_type)
 {
 	QDF_STATUS status = QDF_STATUS_SUCCESS;
+	QDF_STATUS handler_status;
 	struct wlan_pmo_ctx *pmo_ctx;
 	uint8_t i;
 	pmo_psoc_suspend_handler handler;
@@ -578,11 +579,13 @@ QDF_STATUS pmo_resume_all_components(struct wlan_objmgr_psoc *psoc,
 		if (!handler)
 			continue;
 
-		status = handler(psoc, arg);
-		if (QDF_IS_STATUS_ERROR(status)) {
+		handler_status = handler(psoc, arg);
+		if (QDF_IS_STATUS_ERROR(handler_status)) {
+			if (QDF_IS_STATUS_SUCCESS(status))
+				status = handler_status;
 			pmo_fatal("Non-recoverable failure occurred!");
 			pmo_fatal("component %d failed to resume; status: %d",
-				  i, status);
+				  i, handler_status);
 			QDF_BUG(0);
 		}
 	}
