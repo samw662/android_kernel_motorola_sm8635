@@ -756,6 +756,7 @@ const char *hdd_reason_type_to_string(enum netif_reason_type reason)
 {
 	switch (reason) {
 	CASE_RETURN_STRING(WLAN_CONTROL_PATH);
+	CASE_RETURN_STRING(WLAN_SYSTEM_SUSPEND);
 	CASE_RETURN_STRING(WLAN_DATA_FLOW_CONTROL);
 	CASE_RETURN_STRING(WLAN_FW_PAUSE);
 	CASE_RETURN_STRING(WLAN_TX_ABORT);
@@ -1036,6 +1037,27 @@ void hdd_stop_queues_for_ac(struct net_device *dev, enum hdd_wmm_linuxac ac)
 		netif_stop_subqueue(dev, TX_GET_QUEUE_IDX(ac, i));
 }
 
+/* Called under pause_map_lock after dropping the system suspend vote. */
+static void hdd_wake_unpaused_subqueues(struct hdd_adapter *adapter)
+{
+	static const enum netif_reason_type ac_reason[] = {
+		[HDD_LINUX_AC_BE] = WLAN_DATA_FLOW_CTRL_BE_BK,
+		[HDD_LINUX_AC_BK] = WLAN_DATA_FLOW_CTRL_BE_BK,
+		[HDD_LINUX_AC_VI] = WLAN_DATA_FLOW_CTRL_VI,
+		[HDD_LINUX_AC_VO] = WLAN_DATA_FLOW_CTRL_VO,
+		[HDD_LINUX_AC_HI_PRIO] = WLAN_DATA_FLOW_CTRL_PRI,
+	};
+	unsigned int i, ac;
+
+	for (i = 0; i < adapter->dev->num_tx_queues; i++) {
+		ac = i / TX_QUEUES_PER_AC;
+		if (ac < ARRAY_SIZE(ac_reason) &&
+		    (adapter->subqueue_pause_map & BIT(ac_reason[ac])))
+			continue;
+		netif_wake_subqueue(adapter->dev, i);
+	}
+}
+
 /**
  * wlan_hdd_netif_queue_control() - Use for netif_queue related actions
  * @adapter: adapter handle
@@ -1215,7 +1237,10 @@ void wlan_hdd_netif_queue_control(struct hdd_adapter *adapter,
 		temp_map = adapter->pause_map;
 		adapter->pause_map &= ~(1 << reason);
 		if (!adapter->pause_map) {
-			netif_tx_wake_all_queues(adapter->dev);
+			if (reason == WLAN_SYSTEM_SUSPEND && adapter->subqueue_pause_map)
+				hdd_wake_unpaused_subqueues(adapter);
+			else
+				netif_tx_wake_all_queues(adapter->dev);
 			wlan_hdd_update_pause_time(adapter, temp_map);
 		}
 		spin_unlock_bh(&adapter->pause_map_lock);

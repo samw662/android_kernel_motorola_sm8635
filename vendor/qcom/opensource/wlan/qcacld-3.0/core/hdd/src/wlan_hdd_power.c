@@ -1694,7 +1694,7 @@ static int hdd_pause_ns(struct hdd_context *hdd_ctx)
 			  qdf_opmode_str(adapter->device_mode));
 		wlan_hdd_netif_queue_control(adapter,
 					     WLAN_STOP_ALL_NETIF_QUEUE,
-					     WLAN_CONTROL_PATH);
+					     WLAN_SYSTEM_SUSPEND);
 
 		hdd_adapter_dev_put_debug(adapter, NET_DEV_HOLD_SUSPEND_WLAN);
 	}
@@ -1723,7 +1723,7 @@ static int hdd_unpause_ns(struct hdd_context *hdd_ctx)
 	/*loop through all adapters. Concurrency */
 	hdd_for_each_adapter_dev_held_safe(hdd_ctx, adapter, next_adapter,
 					   NET_DEV_HOLD_RESUME_WLAN) {
-		if (wlan_hdd_validate_vdev_id(adapter->deflink->vdev_id)) {
+		if (!(READ_ONCE(adapter->pause_map) & BIT(WLAN_SYSTEM_SUSPEND))) {
 			hdd_adapter_dev_put_debug(adapter,
 						  NET_DEV_HOLD_RESUME_WLAN);
 			continue;
@@ -1734,7 +1734,7 @@ static int hdd_unpause_ns(struct hdd_context *hdd_ctx)
 			  qdf_opmode_str(adapter->device_mode));
 		wlan_hdd_netif_queue_control(adapter,
 					     WLAN_WAKE_ALL_NETIF_QUEUE,
-					     WLAN_CONTROL_PATH);
+					     WLAN_SYSTEM_SUSPEND);
 
 		hdd_adapter_dev_put_debug(adapter, NET_DEV_HOLD_RESUME_WLAN);
 	}
@@ -2106,6 +2106,10 @@ QDF_STATUS hdd_wlan_re_init(void)
 
 	/* Recovery can bypass the normal resume callback. */
 	hdd_for_each_adapter_dev_held_safe(hdd_ctx, iter, next, NET_DEV_HOLD_RESUME_WLAN) {
+		if (READ_ONCE(iter->pause_map) & BIT(WLAN_SYSTEM_SUSPEND))
+			wlan_hdd_netif_queue_control(iter,
+						     WLAN_WAKE_ALL_NETIF_QUEUE,
+						     WLAN_SYSTEM_SUSPEND);
 		hdd_mc_unpause(iter);
 		hdd_adapter_dev_put_debug(iter, NET_DEV_HOLD_RESUME_WLAN);
 	}
@@ -2565,7 +2569,9 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
 		hdd_adapter_dev_put_debug(adapter, dbgid);
 	}
 
-	hdd_pause_ns(hdd_ctx);
+	rc = hdd_pause_ns(hdd_ctx);
+	if (rc)
+		return rc;
 
 	/*
 	 * Suspend all components registered to pmo, abort ongoing scan and
@@ -2574,6 +2580,7 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
 	if (ucfg_pmo_suspend_all_components(hdd_ctx->psoc,
 					    QDF_SYSTEM_SUSPEND)) {
 		hdd_err("Some components not ready to suspend!");
+		hdd_unpause_ns(hdd_ctx);
 		return -EAGAIN;
 	}
 
