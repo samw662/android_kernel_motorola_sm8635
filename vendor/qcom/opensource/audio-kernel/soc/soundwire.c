@@ -14,6 +14,9 @@
 #include <linux/completion.h>
 #include <linux/idr.h>
 #include <linux/pm_runtime.h>
+#include <linux/irq.h>
+#include <linux/irqdomain.h>
+#include <linux/srcu.h>
 #include <soc/soundwire.h>
 
 struct boardinfo {
@@ -26,6 +29,28 @@ static LIST_HEAD(swr_master_list);
 static DEFINE_MUTEX(board_lock);
 static DEFINE_IDR(master_idr);
 static DEFINE_MUTEX(swr_lock);
+
+/* Nested slave IRQ handlers may sleep and re-enter the SoundWire master. */
+DEFINE_STATIC_SRCU(swr_irq_srcu);
+
+void swr_dispatch_slave_irq(struct swr_device *dev)
+{
+	struct irq_domain *domain;
+
+	guard(srcu)(&swr_irq_srcu);
+	/* Pair with publication after IRQ-domain initialization. */
+	domain = smp_load_acquire(&dev->slave_irq);
+	if (domain)
+		handle_nested_irq(irq_find_mapping(domain, 0));
+}
+EXPORT_SYMBOL_GPL(swr_dispatch_slave_irq);
+
+void swr_detach_slave_irq(struct swr_device *dev)
+{
+	WRITE_ONCE(dev->slave_irq, NULL);
+	synchronize_srcu(&swr_irq_srcu);
+}
+EXPORT_SYMBOL_GPL(swr_detach_slave_irq);
 
 static struct device_type swr_dev_type;
 

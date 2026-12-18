@@ -48,6 +48,10 @@ struct swr_device;
 #define SWR_PORT_PARAMS 2
 
 /* Regmap support for soundwire interface */
+struct regmap *__regmap_init_swr(struct swr_device *dev,
+				 const struct regmap_config *config,
+				 struct lock_class_key *lock_key,
+				 const char *lock_name);
 struct regmap *__devm_regmap_init_swr(struct swr_device *dev,
 				      const struct regmap_config *config,
 				      struct lock_class_key *lock_key,
@@ -412,6 +416,9 @@ extern int swr_remove_from_group(struct swr_device *dev, u8 dev_num);
 extern void swr_remove_device(struct swr_device *swr_dev);
 
 extern struct swr_device *get_matching_swr_slave_device(struct device_node *np);
+
+void swr_dispatch_slave_irq(struct swr_device *dev);
+void swr_detach_slave_irq(struct swr_device *dev);
 
 extern int swr_device_wakeup_vote(struct swr_device *dev);
 

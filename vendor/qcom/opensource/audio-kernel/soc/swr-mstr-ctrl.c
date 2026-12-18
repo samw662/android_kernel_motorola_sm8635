@@ -2572,14 +2572,10 @@ handle_irq:
 			list_for_each_entry(swr_dev, &mstr->devices, dev_list) {
 				if (swr_dev->dev_num != devnum)
 					continue;
-				if (swr_dev->slave_irq) {
-					do {
-						swr_dev->slave_irq_pending = 0;
-						handle_nested_irq(
-							irq_find_mapping(
-							swr_dev->slave_irq, 0));
-					} while (swr_dev->slave_irq_pending && swrm->dev_up);
-				}
+				do {
+					swr_dev->slave_irq_pending = 0;
+					swr_dispatch_slave_irq(swr_dev);
+				} while (swr_dev->slave_irq_pending && swrm->dev_up);
 
 			}
 			break;
