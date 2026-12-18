@@ -138,7 +138,8 @@ static const struct irq_domain_ops wcd_domain_ops = {
  */
 int wcd_irq_init(struct wcd_irq_info *irq_info, struct irq_domain **virq)
 {
-	int ret = 0;
+	unsigned int irq;
+	int ret;
 
 	if (!irq_info) {
 		pr_err("%s: Null IRQ handle\n", __func__);
@@ -153,14 +154,21 @@ int wcd_irq_init(struct wcd_irq_info *irq_info, struct irq_domain **virq)
 		return -EINVAL;
 	}
 
-	ret = devm_regmap_add_irq_chip(irq_info->dev, irq_info->regmap,
-				 irq_create_mapping(*virq, 0),
-				 IRQF_ONESHOT, 0, irq_info->wcd_regmap_irq_chip,
-				 &irq_info->irq_chip);
-	if (ret)
-		pr_err("%s: Failed to add IRQs: %d\n",
-			__func__, ret);
+	irq = irq_create_mapping(*virq, 0);
+	if (!irq) {
+		ret = -ENOMEM;
+		goto err_domain;
+	}
+	ret = devm_regmap_add_irq_chip(irq_info->dev, irq_info->regmap, irq,
+				       IRQF_ONESHOT, 0, irq_info->wcd_regmap_irq_chip,
+				       &irq_info->irq_chip);
+	if (!ret)
+		return 0;
 
+	irq_dispose_mapping(irq);
+err_domain:
+	irq_domain_remove(*virq);
+	*virq = NULL;
 	return ret;
 }
 EXPORT_SYMBOL(wcd_irq_init);

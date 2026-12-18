@@ -153,6 +153,9 @@ struct wcd939x_priv {
 	/* wcd to swr dmic notification */
 	bool notify_swr_dmic;
 	struct blocking_notifier_head notifier;
+	void *original_pdata;
+	struct kobject *hs_kobj;
+	bool mbhc_active;
 };
 
 struct wcd939x_micbias_setting {

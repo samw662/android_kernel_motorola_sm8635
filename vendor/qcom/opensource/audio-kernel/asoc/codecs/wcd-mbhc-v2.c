@@ -1905,8 +1905,8 @@ void wcd_mbhc_stop(struct wcd_mbhc *mbhc)
 				mbhc->intr_ids->hph_right_ocp,
 				false);
 	}
+	cancel_delayed_work_sync(&mbhc->mbhc_firmware_dwork);
 	if (mbhc->mbhc_fw || mbhc->mbhc_cal) {
-		cancel_delayed_work_sync(&mbhc->mbhc_firmware_dwork);
 		if (!mbhc->mbhc_cal)
 			release_firmware(mbhc->mbhc_fw);
 		mbhc->mbhc_fw = NULL;
@@ -1990,11 +1990,6 @@ int wcd_mbhc_init(struct wcd_mbhc *mbhc, struct snd_soc_component *component,
 		mbhc->moist_iref = hph_moist_config[1];
 		mbhc->moist_rref = hph_moist_config[2];
 	}
-
-	mbhc->wcd_usbss_aatc_dev_np = of_parse_phandle(card->dev->of_node,
-					"wcd939x-i2c-handle", 0);
-	mbhc->fsa_aatc_dev_np = of_parse_phandle(card->dev->of_node,
-					"fsa4480-i2c-handle", 0);
 
 	mbhc->in_swch_irq_handler = false;
 	mbhc->current_plug = MBHC_PLUG_TYPE_NONE;
@@ -2186,15 +2181,21 @@ int wcd_mbhc_init(struct wcd_mbhc *mbhc, struct snd_soc_component *component,
 			devm_extcon_dev_allocate(component->dev,
 				mbhc_ext_dev_supported_table);
 		if (IS_ERR(mbhc->extdev)) {
-			goto err_ext_dev;
 			ret = PTR_ERR(mbhc->extdev);
+			mbhc->extdev = NULL;
+			goto err_ext_dev;
 		}
 		ret = devm_extcon_dev_register(component->dev, mbhc->extdev);
 		if (ret) {
 			pr_err("%s:audio registration failed\n", __func__);
+			mbhc->extdev = NULL;
 			goto err_ext_dev;
 		}
 	}
+	mbhc->wcd_usbss_aatc_dev_np = of_parse_phandle(card->dev->of_node,
+					"wcd939x-i2c-handle", 0);
+	mbhc->fsa_aatc_dev_np = of_parse_phandle(card->dev->of_node,
+					"fsa4480-i2c-handle", 0);
 	mbhc->deinit_in_progress = false;
 	pr_debug("%s: leave ret %d\n", __func__, ret);
 	return ret;
@@ -2252,6 +2253,11 @@ void wcd_mbhc_deinit(struct wcd_mbhc *mbhc)
 					&mbhc->correct_plug_swch);
 		WCD_MBHC_RSC_UNLOCK(mbhc);
 	}
+	wcd_cancel_btn_work(mbhc);
+	of_node_put(mbhc->fsa_aatc_dev_np);
+	mbhc->fsa_aatc_dev_np = NULL;
+	of_node_put(mbhc->wcd_usbss_aatc_dev_np);
+	mbhc->wcd_usbss_aatc_dev_np = NULL;
 	mutex_destroy(&mbhc->codec_resource_lock);
 }
 EXPORT_SYMBOL(wcd_mbhc_deinit);

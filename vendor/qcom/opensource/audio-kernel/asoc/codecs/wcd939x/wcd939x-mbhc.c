@@ -1423,7 +1423,13 @@ static int usbcss_hs_sysfs_init(struct wcd939x_priv *wcd939x)
 	for (i = 0; i < ARRAY_SIZE(usbcss_sysfs_files); i++) {
 		rc = create_sysfs_entry_file(wcd939x, usbcss_sysfs_files[i],
 				0644, i, kobj);
+		if (rc) {
+			kobject_del(kobj);
+			kobject_put(kobj);
+			return rc;
+		}
 	}
+	wcd939x->hs_kobj = kobj;
 
 	return 0;
 }
@@ -2222,19 +2228,19 @@ EXPORT_SYMBOL(wcd939x_mbhc_hs_detect_exit);
 void wcd939x_mbhc_ssr_down(struct wcd939x_mbhc *mbhc,
 			struct snd_soc_component *component)
 {
-	struct wcd_mbhc *wcd_mbhc = NULL;
+	struct wcd939x_priv *priv;
 
 	if (!mbhc || !component)
 		return;
 
-	wcd_mbhc = &mbhc->wcd_mbhc;
-	if (!wcd_mbhc) {
-		dev_err_ratelimited(component->dev, "%s: wcd_mbhc is NULL\n", __func__);
+	priv = snd_soc_component_get_drvdata(component);
+	if (!priv->mbhc_active)
 		return;
-	}
 
-	wcd939x_mbhc_hs_detect_exit(component);
-	wcd_mbhc_deinit(wcd_mbhc);
+	if (mbhc->wcd_mbhc.mbhc_cfg)
+		wcd939x_mbhc_hs_detect_exit(component);
+	wcd_mbhc_deinit(&mbhc->wcd_mbhc);
+	priv->mbhc_active = false;
 }
 EXPORT_SYMBOL(wcd939x_mbhc_ssr_down);
 
@@ -2249,12 +2255,16 @@ EXPORT_SYMBOL(wcd939x_mbhc_ssr_down);
 int wcd939x_mbhc_post_ssr_init(struct wcd939x_mbhc *mbhc,
 			     struct snd_soc_component *component)
 {
+	struct wcd939x_priv *priv;
 	int ret = 0;
 	struct wcd_mbhc *wcd_mbhc = NULL;
 
 	if (!mbhc || !component)
 		return -EINVAL;
 
+	priv = snd_soc_component_get_drvdata(component);
+	if (priv->mbhc_active)
+		return 0;
 	wcd_mbhc = &mbhc->wcd_mbhc;
 	if (wcd_mbhc == NULL) {
 		pr_err("%s: wcd_mbhc is NULL\n", __func__);
@@ -2272,6 +2282,7 @@ int wcd939x_mbhc_post_ssr_init(struct wcd939x_mbhc *mbhc,
 		goto done;
 	}
 
+	priv->mbhc_active = true;
 done:
 	return ret;
 }
@@ -2300,6 +2311,10 @@ int wcd939x_mbhc_init(struct wcd939x_mbhc **mbhc,
 		return -EINVAL;
 	}
 
+	wcd939x = dev_get_drvdata(component->dev);
+	if (!wcd939x)
+		return -EINVAL;
+
 	wcd939x_mbhc = devm_kzalloc(component->dev, sizeof(struct wcd939x_mbhc),
 				    GFP_KERNEL);
 	if (!wcd939x_mbhc)
@@ -2308,12 +2323,6 @@ int wcd939x_mbhc_init(struct wcd939x_mbhc **mbhc,
 	wcd939x_mbhc->fw_data = fw_data;
 	BLOCKING_INIT_NOTIFIER_HEAD(&wcd939x_mbhc->notifier);
 	wcd_mbhc = &wcd939x_mbhc->wcd_mbhc;
-	if (wcd_mbhc == NULL) {
-		pr_err("%s: wcd_mbhc is NULL\n", __func__);
-		ret = -EINVAL;
-		goto err;
-	}
-
 	/* Setting default mbhc detection logic to ADC */
 	wcd_mbhc->mbhc_detection_logic = WCD_DETECTION_ADC;
 
@@ -2346,12 +2355,7 @@ int wcd939x_mbhc_init(struct wcd939x_mbhc **mbhc,
 	snd_soc_add_component_controls(component, hph_type_detect_controls,
 				   ARRAY_SIZE(hph_type_detect_controls));
 
-	wcd939x = dev_get_drvdata(component->dev);
-	if (!wcd939x) {
-		dev_err(component->dev, "%s: wcd939x pointer is NULL\n", __func__);
-		ret = -EINVAL;
-		goto err;
-	}
+	wcd939x->mbhc_active = true;
 	usbcss_hs_sysfs_init(wcd939x);
 
 	return 0;
@@ -2385,8 +2389,14 @@ void wcd939x_mbhc_deinit(struct snd_soc_component *component)
 
 	wcd939x_mbhc = wcd939x->mbhc;
 	if (wcd939x_mbhc) {
-		del_timer(&wcd939x_mbhc->rdown_timer);
-		wcd_mbhc_deinit(&wcd939x_mbhc->wcd_mbhc);
+		if (wcd939x->hs_kobj) {
+			kobject_del(wcd939x->hs_kobj);
+			kobject_put(wcd939x->hs_kobj);
+			wcd939x->hs_kobj = NULL;
+		}
+		wcd939x_mbhc_ssr_down(wcd939x_mbhc, component);
+		del_timer_sync(&wcd939x_mbhc->rdown_timer);
+		wcd939x->mbhc = NULL;
 		devm_kfree(component->dev, wcd939x_mbhc);
 	}
 }

@@ -13,6 +13,7 @@
 #include <linux/component.h>
 #include <linux/stringify.h>
 #include <linux/regulator/consumer.h>
+#include <linux/irqdomain.h>
 #include <sound/soc.h>
 #include <sound/tlv.h>
 #include <soc/soundwire.h>
@@ -112,6 +113,7 @@ enum {
 	WCD_ADC2_MODE,
 	WCD_ADC3_MODE,
 	WCD_ADC4_MODE,
+	WCD_PX_SUSPENDED,
 };
 
 enum {
@@ -633,7 +635,10 @@ static int wcd939x_parse_port_mapping(struct device *dev,
 	for (i = 0; i < map_length; i++) {
 		port_num = dt_array[NUM_SWRS_DT_PARAMS * i];
 
+		if (port_num != old_port_num)
+			ch_iter = 0;
 		if (port_num >= MAX_PORT || ch_iter >= MAX_CH_PER_PORT) {
+			ret = -EINVAL;
 			dev_err(dev, "%s: Invalid port or channel number\n", __func__);
 			goto err_pdata_fail;
 		}
@@ -642,9 +647,6 @@ static int wcd939x_parse_port_mapping(struct device *dev,
 		ch_mask = dt_array[NUM_SWRS_DT_PARAMS * i + 2];
 		ch_rate = dt_array[NUM_SWRS_DT_PARAMS * i + 3];
 		master_port_type = dt_array[NUM_SWRS_DT_PARAMS * i + 4];
-
-		if (port_num != old_port_num)
-			ch_iter = 0;
 
 		(*map)[port_num][ch_iter].slave_port_type = slave_port_type;
 		(*map)[port_num][ch_iter].ch_mask = ch_mask;
@@ -2777,7 +2779,6 @@ static int wcd939x_event_notify(struct notifier_block *block,
 		} else {
 			wcd939x_mbhc_hs_detect(component, mbhc->mbhc_cfg);
 		}
-		wcd939x->mbhc->wcd_mbhc.deinit_in_progress = false;
 		wcd939x->dev_up = true;
 		if(wcd939x->notify_swr_dmic)
 			blocking_notifier_call_chain(&wcd939x->notifier,
@@ -3372,7 +3373,7 @@ static int wcd939x_codec_enable_vdd_buck(struct snd_soc_dapm_widget *w,
 						pdata->regulator,
 						pdata->num_supplies,
 						"cdc-vdd-buck");
-		if (ret == -EINVAL) {
+		if (ret) {
 			dev_err_ratelimited(component->dev, "%s: vdd buck is not enabled\n",
 				__func__);
 			return ret;
@@ -4515,8 +4516,6 @@ static int wcd939x_soc_codec_probe(struct snd_soc_component *component)
 	wcd939x->component = component;
 	snd_soc_component_init_regmap(component, wcd939x->regmap);
 
-	devm_regmap_qti_debugfs_register(&wcd939x->tx_swr_dev->dev, wcd939x->regmap);
-
 	/*Harmonium contains only one variant i.e wcd9395*/
 	wcd939x->variant = WCD9395;
 
@@ -4581,7 +4580,7 @@ static int wcd939x_soc_codec_probe(struct snd_soc_component *component)
 			dev_err(component->dev,
 				"%s: Failed to add snd ctrls for variant: %d\n",
 				__func__, wcd939x->variant);
-			goto err_hwdep;
+			goto err_mbhc;
 		}
 	}
 	if (wcd939x->variant == WCD9395) {
@@ -4591,7 +4590,7 @@ static int wcd939x_soc_codec_probe(struct snd_soc_component *component)
 			dev_err(component->dev,
 				"%s: Failed to add snd ctrls for variant: %d\n",
 				__func__, wcd939x->variant);
-			goto err_hwdep;
+			goto err_mbhc;
 		}
 	}
        /* Register event notifier */
@@ -4604,15 +4603,18 @@ static int wcd939x_soc_codec_probe(struct snd_soc_component *component)
 			dev_err(component->dev,
 				"%s: Failed to register notifier %d\n",
 				__func__, ret);
-			return ret;
+			goto err_mbhc;
 		}
 	}
 	return ret;
 
+err_mbhc:
+	wcd939x_mbhc_deinit(component);
 err_hwdep:
 	wcd939x->fw_data = NULL;
 
 err:
+	wcd939x->component = NULL;
 	return ret;
 }
 
@@ -4629,6 +4631,8 @@ static void wcd939x_soc_codec_remove(struct snd_soc_component *component)
 		wcd939x->register_notifier(wcd939x->handle,
 						&wcd939x->nblock,
 						false);
+	wcd939x_mbhc_deinit(component);
+	wcd939x->component = NULL;
 }
 
 static int wcd939x_soc_codec_suspend(struct snd_soc_component *component)
@@ -4703,6 +4707,8 @@ static int wcd939x_reset(struct device *dev)
 	}
 
 	value = msm_cdc_pinctrl_get_state(wcd939x->rst_np);
+	if (value < 0)
+		return -EPROBE_DEFER;
 	if (value > 0) {
 		pr_info("%s: msm_cdc_pinctrl_get_state return %d", __func__, value);
 		return 0;
@@ -4717,7 +4723,7 @@ static int wcd939x_reset(struct device *dev)
 	if (rc) {
 		dev_err_ratelimited(dev, "%s: wcd sleep state request fail!\n",
 				__func__);
-		return -EPROBE_DEFER;
+		return rc;
 	}
 	/* 20us sleep required after pulling the reset gpio to LOW */
 	usleep_range(80, 85);
@@ -4726,7 +4732,7 @@ static int wcd939x_reset(struct device *dev)
 	if (rc) {
 		dev_err_ratelimited(dev, "%s: wcd active state request fail!\n",
 				__func__);
-		return -EPROBE_DEFER;
+		return rc;
 	}
 	/* 20us sleep required after pulling the reset gpio to HIGH */
 	usleep_range(80, 85);
@@ -5113,41 +5119,46 @@ static int wcd939x_reset_low(struct device *dev)
 	return rc;
 }
 
-struct wcd939x_pdata *wcd939x_populate_dt_data(struct device *dev)
+static void wcd939x_release_pdata(void *data)
 {
-	struct wcd939x_pdata *pdata = NULL;
+	struct wcd939x_priv *priv = data;
+	struct wcd939x_pdata *pdata = dev_get_platdata(priv->dev);
 
-	pdata = devm_kzalloc(dev, sizeof(struct wcd939x_pdata),
-				GFP_KERNEL);
+	of_node_put(pdata->tx_slave);
+	of_node_put(pdata->rx_slave);
+	of_node_put(pdata->rst_np);
+	priv->dev->platform_data = priv->original_pdata;
+}
+
+static int wcd939x_populate_dt_data(struct device *dev)
+{
+	struct wcd939x_priv *priv = dev_get_drvdata(dev);
+	struct wcd939x_pdata *pdata;
+	int ret;
+
+	pdata = devm_kzalloc(dev, sizeof(*pdata), GFP_KERNEL);
 	if (!pdata)
-		return NULL;
+		return -ENOMEM;
 
-	pdata->rst_np = of_parse_phandle(dev->of_node,
-			"qcom,wcd-rst-gpio-node", 0);
+	priv->original_pdata = dev->platform_data;
+	dev->platform_data = pdata;
+	ret = devm_add_action_or_reset(dev, wcd939x_release_pdata, priv);
+	if (ret)
+		return ret;
 
-	if (!pdata->rst_np) {
-		dev_err_ratelimited(dev, "%s: Looking up %s property in node %s failed\n",
-				__func__, "qcom,wcd-rst-gpio-node",
-				dev->of_node->full_name);
-		return NULL;
-	}
-
-	/* Parse power supplies */
-	msm_cdc_get_power_supplies(dev, &pdata->regulator,
-				   &pdata->num_supplies);
-	if (!pdata->regulator || (pdata->num_supplies <= 0)) {
-		dev_err_ratelimited(dev, "%s: no power supplies defined for codec\n",
-			__func__);
-		return NULL;
-	}
-
+	pdata->rst_np = of_parse_phandle(dev->of_node, "qcom,wcd-rst-gpio-node", 0);
 	pdata->rx_slave = of_parse_phandle(dev->of_node, "qcom,rx-slave", 0);
 	pdata->tx_slave = of_parse_phandle(dev->of_node, "qcom,tx-slave", 0);
+	if (!pdata->rst_np || !pdata->rx_slave || !pdata->tx_slave)
+		return dev_err_probe(dev, -EINVAL, "Missing reset or SoundWire phandle\n");
+
+	ret = msm_cdc_get_power_supplies(dev, &pdata->regulator, &pdata->num_supplies);
+	if (ret)
+		return ret;
 
 	wcd939x_dt_parse_micbias_info(dev, &pdata->micbias);
 	wcd939x_dt_parse_usbcss_hs_info(dev, &pdata->usbcss_hs);
-
-	return pdata;
+	return 0;
 }
 
 static irqreturn_t wcd939x_wd_handle_irq(int irq, void *data)
@@ -5223,6 +5234,15 @@ static void wcd939x_update_regmap_cache(struct wcd939x_priv *wcd939x)
 	}
 }
 
+static void wcd939x_release_irq_domain(struct wcd939x_priv *wcd939x)
+{
+	swr_detach_slave_irq(wcd939x->tx_swr_dev);
+	wcd_irq_exit(&wcd939x->irq_info, wcd939x->virq);
+	irq_dispose_mapping(irq_find_mapping(wcd939x->virq, 0));
+	irq_domain_remove(wcd939x->virq);
+	wcd939x->virq = NULL;
+}
+
 static int wcd939x_bind(struct device *dev)
 {
 	int ret = 0, i = 0;
@@ -5261,8 +5281,10 @@ static int wcd939x_bind(struct device *dev)
 		ret = -ENODEV;
 		goto err;
 	}
-	swr_init_port_params(wcd939x->tx_swr_dev, SWR_NUM_PORTS,
-			     wcd939x->swr_tx_port_params);
+	ret = swr_init_port_params(wcd939x->tx_swr_dev, SWR_NUM_PORTS,
+				   wcd939x->swr_tx_port_params);
+	if (ret)
+		goto err;
 
 	/* Check WCD9395 version */
 	swr_read(wcd939x->tx_swr_dev, wcd939x->tx_swr_dev->dev_num,
@@ -5277,13 +5299,14 @@ static int wcd939x_bind(struct device *dev)
 	dev_info(dev, "%s: wcd9395 version: %s\n", __func__,
 			version_to_str(wcd939x->version));
 	wcd939x_regmap_config.readable_reg = wcd939x_readable_register;
-	wcd939x->regmap = devm_regmap_init_swr(wcd939x->tx_swr_dev,
-					       &wcd939x_regmap_config);
-	if (!wcd939x->regmap) {
+	wcd939x->regmap = regmap_init_swr(wcd939x->tx_swr_dev, &wcd939x_regmap_config);
+	if (IS_ERR(wcd939x->regmap)) {
+		ret = PTR_ERR(wcd939x->regmap);
 		dev_err_ratelimited(dev, "%s: Regmap init failed\n",
 				__func__);
 		goto err;
 	}
+	regmap_qti_debugfs_register(&wcd939x->tx_swr_dev->dev, wcd939x->regmap);
 #if IS_ENABLED(CONFIG_QCOM_WCD_USBSS_I2C)
 	regmap_read(wcd939x->regmap, WCD939X_EFUSE_REG_17, &val);
 	if (wcd939x_version == WCD939X_VERSION_2_0 && val < 3)
@@ -5306,9 +5329,10 @@ static int wcd939x_bind(struct device *dev)
 	if (ret) {
 		dev_err_ratelimited(wcd939x->dev, "%s: IRQ init failed: %d\n",
 			__func__, ret);
-		goto err;
+		goto err_regmap;
 	}
-	wcd939x->tx_swr_dev->slave_irq = wcd939x->virq;
+	/* Publish the initialized domain to the SoundWire master thread. */
+	smp_store_release(&wcd939x->tx_swr_dev->slave_irq, wcd939x->virq);
 
 	ret = wcd939x_set_micbias_data(wcd939x, pdata);
 	if (ret < 0) {
@@ -5317,12 +5341,18 @@ static int wcd939x_bind(struct device *dev)
 	}
 
 	/* Request for watchdog interrupt */
-	wcd_request_irq(&wcd939x->irq_info, WCD939X_IRQ_HPHR_PDM_WD_INT,
+	ret = wcd_request_irq(&wcd939x->irq_info, WCD939X_IRQ_HPHR_PDM_WD_INT,
 			"HPHR PDM WD INT", wcd939x_wd_handle_irq, NULL);
-	wcd_request_irq(&wcd939x->irq_info, WCD939X_IRQ_HPHL_PDM_WD_INT,
+	if (ret)
+		goto err_irq;
+	ret = wcd_request_irq(&wcd939x->irq_info, WCD939X_IRQ_HPHL_PDM_WD_INT,
 			"HPHL PDM WD INT", wcd939x_wd_handle_irq, NULL);
-	wcd_request_irq(&wcd939x->irq_info, WCD939X_IRQ_EAR_PDM_WD_INT,
+	if (ret)
+		goto err_hphr;
+	ret = wcd_request_irq(&wcd939x->irq_info, WCD939X_IRQ_EAR_PDM_WD_INT,
 			"EAR PDM WD INT", wcd939x_wd_handle_irq, NULL);
+	if (ret)
+		goto err_hphl;
 	/* Disable watchdog interrupt for HPH and EAR */
 	wcd_disable_irq(&wcd939x->irq_info, WCD939X_IRQ_HPHR_PDM_WD_INT);
 	wcd_disable_irq(&wcd939x->irq_info, WCD939X_IRQ_HPHL_PDM_WD_INT);
@@ -5333,13 +5363,22 @@ static int wcd939x_bind(struct device *dev)
 	if (ret) {
 		dev_err_ratelimited(dev, "%s: Codec registration failed\n",
 				__func__);
-		goto err_irq;
+		goto err_ear;
 	}
 	wcd939x->dev_up = true;
 
 	return ret;
+err_ear:
+	wcd_free_irq(&wcd939x->irq_info, WCD939X_IRQ_EAR_PDM_WD_INT, NULL);
+err_hphl:
+	wcd_free_irq(&wcd939x->irq_info, WCD939X_IRQ_HPHL_PDM_WD_INT, NULL);
+err_hphr:
+	wcd_free_irq(&wcd939x->irq_info, WCD939X_IRQ_HPHR_PDM_WD_INT, NULL);
 err_irq:
-	wcd_irq_exit(&wcd939x->irq_info, wcd939x->virq);
+	wcd939x_release_irq_domain(wcd939x);
+err_regmap:
+	regmap_qti_debugfs_unregister(wcd939x->regmap);
+	regmap_exit(wcd939x->regmap);
 err:
 	component_unbind_all(dev, wcd939x);
 	return ret;
@@ -5349,11 +5388,14 @@ static void wcd939x_unbind(struct device *dev)
 {
 	struct wcd939x_priv *wcd939x = dev_get_drvdata(dev);
 
+	snd_soc_unregister_component(dev);
+	wcd939x->component = NULL;
 	wcd_free_irq(&wcd939x->irq_info, WCD939X_IRQ_HPHR_PDM_WD_INT, NULL);
 	wcd_free_irq(&wcd939x->irq_info, WCD939X_IRQ_HPHL_PDM_WD_INT, NULL);
 	wcd_free_irq(&wcd939x->irq_info, WCD939X_IRQ_EAR_PDM_WD_INT, NULL);
-	wcd_irq_exit(&wcd939x->irq_info, wcd939x->virq);
-	snd_soc_unregister_component(dev);
+	wcd939x_release_irq_domain(wcd939x);
+	regmap_qti_debugfs_unregister(wcd939x->regmap);
+	regmap_exit(wcd939x->regmap);
 	component_unbind_all(dev, wcd939x);
 }
 
@@ -5372,40 +5414,32 @@ static int wcd939x_compare_of(struct device *dev, void *data)
 	return dev->of_node == data;
 }
 
-static void wcd939x_release_of(struct device *dev, void *data)
+static void wcd939x_disable_supplies(void *data)
 {
-	of_node_put(data);
-}
+	struct wcd939x_priv *wcd939x = data;
+	struct wcd939x_pdata *pdata = dev_get_platdata(wcd939x->dev);
+	int i, ret;
 
-static int wcd939x_add_slave_components(struct device *dev,
-				struct component_match **matchptr)
-{
-	struct device_node *np, *rx_node, *tx_node;
+	/* This consumer's votes include runtime buck and retention transitions. */
+	for (i = pdata->num_supplies - 1; i >= 0; i--) {
+		if (!pdata->regulator[i].vote)
+			continue;
 
-	np = dev->of_node;
-
-	rx_node = of_parse_phandle(np, "qcom,rx-slave", 0);
-	if (!rx_node) {
-		dev_err_ratelimited(dev, "%s: Rx-slave node not defined\n", __func__);
-		return -ENODEV;
+		ret = regulator_disable(wcd939x->supplies[i].consumer);
+		if (ret)
+			dev_err(wcd939x->dev, "Failed to disable %s: %d\n",
+				wcd939x->supplies[i].supply, ret);
+		else
+			pdata->regulator[i].vote = false;
 	}
-	of_node_get(rx_node);
-	component_match_add_release(dev, matchptr,
-			wcd939x_release_of,
-			wcd939x_compare_of,
-			rx_node);
+	for (i = pdata->num_supplies - 1; i >= 0; i--) {
+		struct cdc_regulator *rail = &pdata->regulator[i];
 
-	tx_node = of_parse_phandle(np, "qcom,tx-slave", 0);
-	if (!tx_node) {
-		dev_err_ratelimited(dev, "%s: Tx-slave node not defined\n", __func__);
-			return -ENODEV;
+		if (!rail->regulator || rail->vote)
+			continue;
+		regulator_set_load(rail->regulator, 0);
+		regulator_set_voltage(rail->regulator, 0, INT_MAX);
 	}
-	of_node_get(tx_node);
-	component_match_add_release(dev, matchptr,
-			wcd939x_release_of,
-			wcd939x_compare_of,
-			tx_node);
-	return 0;
 }
 
 static int wcd939x_probe(struct platform_device *pdev)
@@ -5425,21 +5459,23 @@ static int wcd939x_probe(struct platform_device *pdev)
 	dev_set_drvdata(dev, wcd939x);
 	wcd939x->dev = dev;
 
-	pdata = wcd939x_populate_dt_data(dev);
-	if (!pdata) {
-		dev_err(dev, "%s: Fail to obtain platform data\n", __func__);
-		return -EINVAL;
-	}
-	dev->platform_data = pdata;
+	ret = wcd939x_populate_dt_data(dev);
+	if (ret)
+		return ret;
+	pdata = dev_get_platdata(dev);
 
 	wcd939x->rst_np = pdata->rst_np;
 	ret = msm_cdc_init_supplies(dev, &wcd939x->supplies,
 				    pdata->regulator, pdata->num_supplies);
-	if (!wcd939x->supplies) {
+	if (ret) {
 		dev_err(dev, "%s: Cannot init wcd supplies\n",
 			__func__);
 		return ret;
 	}
+
+	ret = devm_add_action_or_reset(dev, wcd939x_disable_supplies, wcd939x);
+	if (ret)
+		return ret;
 
 	plat_data = dev_get_platdata(dev->parent);
 	if (!plat_data) {
@@ -5489,8 +5525,8 @@ static int wcd939x_probe(struct platform_device *pdev)
 
 	ret = wcd939x_parse_port_mapping(dev, "qcom,rx_swr_ch_map",
 					CODEC_RX);
-	ret |= wcd939x_parse_port_mapping(dev, "qcom,tx_swr_ch_map",
-					CODEC_TX);
+	if (!ret)
+		ret = wcd939x_parse_port_mapping(dev, "qcom,tx_swr_ch_map", CODEC_TX);
 
 	if (ret) {
 		dev_err(dev, "Failed to read port mapping\n");
@@ -5505,9 +5541,12 @@ static int wcd939x_probe(struct platform_device *pdev)
 
 	mutex_init(&wcd939x->wakeup_lock);
 	mutex_init(&wcd939x->micb_lock);
-	ret = wcd939x_add_slave_components(dev, &match);
-	if (ret)
+	component_match_add(dev, &match, wcd939x_compare_of, pdata->rx_slave);
+	component_match_add(dev, &match, wcd939x_compare_of, pdata->tx_slave);
+	if (IS_ERR(match)) {
+		ret = PTR_ERR(match);
 		goto err_lock_init;
+	}
 
 	ret = wcd939x_reset(dev);
 	if (ret) {
@@ -5517,8 +5556,10 @@ static int wcd939x_probe(struct platform_device *pdev)
 
 	wcd939x->wakeup = wcd939x_wakeup;
 
-	return component_master_add_with_match(dev,
-					&wcd939x_comp_ops, match);
+	ret = component_master_add_with_match(dev, &wcd939x_comp_ops, match);
+	if (!ret)
+		return 0;
+	wcd939x_reset_low(dev);
 
 err_lock_init:
 	mutex_destroy(&wcd939x->micb_lock);
@@ -5533,6 +5574,7 @@ static int wcd939x_remove(struct platform_device *pdev)
 
 	wcd939x = platform_get_drvdata(pdev);
 	component_master_del(&pdev->dev, &wcd939x_comp_ops);
+	wcd939x_reset_low(&pdev->dev);
 	mutex_destroy(&wcd939x->micb_lock);
 	mutex_destroy(&wcd939x->wakeup_lock);
 	dev_set_drvdata(&pdev->dev, NULL);
@@ -5541,115 +5583,78 @@ static int wcd939x_remove(struct platform_device *pdev)
 }
 
 #ifdef CONFIG_PM_SLEEP
+static int wcd939x_set_supply_load(struct wcd939x_priv *wcd939x, bool low)
+{
+	struct wcd939x_pdata *pdata = dev_get_platdata(wcd939x->dev);
+	int ret;
+
+	ret = msm_cdc_set_supplies_lpm_mode(wcd939x->dev, wcd939x->supplies,
+					    pdata->regulator, pdata->num_supplies, low);
+	/* A failed multi-rail change can leave individual loads in LPM. */
+	if (low || ret)
+		set_bit(WCD_SUPPLIES_LPM_MODE, &wcd939x->status_mask);
+	else
+		clear_bit(WCD_SUPPLIES_LPM_MODE, &wcd939x->status_mask);
+	return ret;
+}
+
 static int wcd939x_suspend(struct device *dev)
 {
-	struct wcd939x_priv *wcd939x = NULL;
-	int ret = 0;
-	struct wcd939x_pdata *pdata = NULL;
-
-	if (!dev)
-		return -ENODEV;
-
-	wcd939x = dev_get_drvdata(dev);
-	if (!wcd939x)
-		return -EINVAL;
-
-	pdata = dev_get_platdata(wcd939x->dev);
-
-	if (!pdata) {
-		dev_err_ratelimited(dev, "%s: pdata is NULL\n", __func__);
-		return -EINVAL;
-	}
+	struct wcd939x_priv *wcd939x = dev_get_drvdata(dev);
+	struct wcd939x_pdata *pdata = dev_get_platdata(dev);
+	int ret;
 
 	if (test_bit(ALLOW_BUCK_DISABLE, &wcd939x->status_mask)) {
-		ret = msm_cdc_disable_ondemand_supply(wcd939x->dev,
-						wcd939x->supplies,
-						pdata->regulator,
-						pdata->num_supplies,
-						"cdc-vdd-buck");
-		if (ret == -EINVAL) {
-			dev_err_ratelimited(dev, "%s: vdd buck is not disabled\n",
-				__func__);
-			return 0;
-		}
+		ret = msm_cdc_disable_ondemand_supply(dev, wcd939x->supplies, pdata->regulator,
+						      pdata->num_supplies, "cdc-vdd-buck");
+		if (ret)
+			return ret;
 		clear_bit(ALLOW_BUCK_DISABLE, &wcd939x->status_mask);
 	}
-	if (wcd939x->dapm_bias_off ||
-		(wcd939x->component &&
-		(snd_soc_component_get_bias_level(wcd939x->component) ==
-			SND_SOC_BIAS_OFF))) {
-		msm_cdc_set_supplies_lpm_mode(wcd939x->dev,
-					      wcd939x->supplies,
-					      pdata->regulator,
-					      pdata->num_supplies,
-					      true);
-		set_bit(WCD_SUPPLIES_LPM_MODE, &wcd939x->status_mask);
-		if (msm_cdc_is_ondemand_supply(wcd939x->dev, wcd939x->supplies, pdata->regulator,
-				pdata->num_supplies, "cdc-vdd-px")) {
 
-			if (msm_cdc_supply_supports_retention_mode(wcd939x->dev, wcd939x->supplies,
-					pdata->regulator, pdata->num_supplies, "cdc-vdd-px") &&
-					msm_cdc_check_supply_vote(wcd939x->dev, wcd939x->supplies,
-					pdata->regulator, pdata->num_supplies, "cdc-vdd-px")) {
-				ret = msm_cdc_disable_ondemand_supply(wcd939x->dev,
-					wcd939x->supplies, pdata->regulator,
-					pdata->num_supplies, "cdc-vdd-px");
-				if (ret) {
-					dev_dbg(dev, "%s: vdd px supply suspend failed!\n",
-						__func__);
-				}
-			}
-		}
+	if (!wcd939x->dapm_bias_off && (!wcd939x->component ||
+	    snd_soc_component_get_bias_level(wcd939x->component) != SND_SOC_BIAS_OFF))
+		return 0;
+
+	ret = wcd939x_set_supply_load(wcd939x, true);
+	if (ret)
+		goto restore_load;
+
+	if (msm_cdc_is_ondemand_supply(dev, wcd939x->supplies, pdata->regulator,
+				       pdata->num_supplies, "cdc-vdd-px") &&
+	    msm_cdc_supply_supports_retention_mode(dev, wcd939x->supplies, pdata->regulator,
+						   pdata->num_supplies, "cdc-vdd-px") &&
+	    msm_cdc_check_supply_vote(dev, wcd939x->supplies, pdata->regulator,
+				      pdata->num_supplies, "cdc-vdd-px")) {
+		ret = msm_cdc_disable_ondemand_supply(dev, wcd939x->supplies, pdata->regulator,
+						      pdata->num_supplies, "cdc-vdd-px");
+		if (ret)
+			goto restore_load;
+		set_bit(WCD_PX_SUSPENDED, &wcd939x->status_mask);
 	}
-
 	return 0;
+
+restore_load:
+	wcd939x_set_supply_load(wcd939x, false);
+	return ret;
 }
 
 static int wcd939x_resume(struct device *dev)
 {
-	int ret = 0;
-	struct wcd939x_priv *wcd939x = NULL;
-	struct wcd939x_pdata *pdata = NULL;
+	struct wcd939x_priv *wcd939x = dev_get_drvdata(dev);
+	struct wcd939x_pdata *pdata = dev_get_platdata(dev);
+	int ret = 0, load_ret = 0;
 
-	if (!dev)
-		return -ENODEV;
-
-	wcd939x = dev_get_drvdata(dev);
-	if (!wcd939x)
-		return -EINVAL;
-
-	pdata = dev_get_platdata(wcd939x->dev);
-
-	if (!pdata) {
-		dev_err_ratelimited(dev, "%s: pdata is NULL\n", __func__);
-		return -EINVAL;
+	if (test_bit(WCD_PX_SUSPENDED, &wcd939x->status_mask)) {
+		ret = msm_cdc_enable_ondemand_supply(dev, wcd939x->supplies, pdata->regulator,
+						     pdata->num_supplies, "cdc-vdd-px");
+		if (!ret)
+			clear_bit(WCD_PX_SUSPENDED, &wcd939x->status_mask);
 	}
+	if (test_bit(WCD_SUPPLIES_LPM_MODE, &wcd939x->status_mask))
+		load_ret = wcd939x_set_supply_load(wcd939x, false);
 
-	if (msm_cdc_is_ondemand_supply(wcd939x->dev, wcd939x->supplies, pdata->regulator,
-			pdata->num_supplies, "cdc-vdd-px")) {
-		if (msm_cdc_supply_supports_retention_mode(wcd939x->dev, wcd939x->supplies,
-				pdata->regulator, pdata->num_supplies, "cdc-vdd-px") &&
-			!msm_cdc_check_supply_vote(wcd939x->dev, wcd939x->supplies,
-					pdata->regulator, pdata->num_supplies, "cdc-vdd-px")) {
-			ret = msm_cdc_enable_ondemand_supply(wcd939x->dev, wcd939x->supplies,
-					pdata->regulator, pdata->num_supplies, "cdc-vdd-px");
-			if (ret) {
-				dev_dbg(dev, "%s: vdd px supply resume failed!\n",
-					__func__);
-			}
-		}
-	}
-
-	if (test_bit(WCD_SUPPLIES_LPM_MODE, &wcd939x->status_mask)) {
-		msm_cdc_set_supplies_lpm_mode(wcd939x->dev,
-					      wcd939x->supplies,
-					      pdata->regulator,
-					      pdata->num_supplies,
-					      false);
-		clear_bit(WCD_SUPPLIES_LPM_MODE, &wcd939x->status_mask);
-	}
-
-	return 0;
+	return ret ? ret : load_ret;
 }
 
 static const struct dev_pm_ops wcd939x_dev_pm_ops = {

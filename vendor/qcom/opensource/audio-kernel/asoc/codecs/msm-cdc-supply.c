@@ -91,6 +91,7 @@ static int msm_cdc_dt_parse_vreg_info(struct device *dev,
 		 cdc_vreg->lpm_supported, cdc_vreg->rem_supported);
 
 done:
+	of_node_put(regulator_node);
 	return rc;
 }
 
@@ -468,7 +469,7 @@ int msm_cdc_set_supplies_lpm_mode(struct device *dev,
 				int num_supplies,
 				bool flag)
 {
-	int rc = 0, i;
+	int ret = 0, rc, i;
 
 	if (!supplies) {
 		pr_err_ratelimited("%s: supplies is NULL\n",
@@ -485,20 +486,23 @@ int msm_cdc_set_supplies_lpm_mode(struct device *dev,
 			rc = regulator_set_load(
 				supplies[i].consumer,
 				flag ? 0 : cdc_vreg[i].optimum_uA);
-			if (rc)
+			if (rc) {
+				if (!ret)
+					ret = rc;
 				dev_err_ratelimited(dev,
 					"%s: failed to set supply %s to %s, err:%d\n",
 					__func__, supplies[i].supply,
 					flag ? "LPM" : "NOM",
 					rc);
-			else
+			} else {
 				dev_dbg(dev, "%s: regulator %s load set to %s\n",
 					__func__, supplies[i].supply,
 					flag ? "LPM" : "NOM");
+			}
 		}
 	}
 
-	return rc;
+	return ret;
 }
 EXPORT_SYMBOL(msm_cdc_set_supplies_lpm_mode);
 
@@ -735,22 +739,22 @@ int msm_cdc_init_supplies_v2(struct device *dev,
 		if (cdc_vreg[i].ondemand && vote_regulator_on_demand)
 			continue;
 
-		cdc_vreg[i].regulator = vsup[i].consumer;
-
 		rc = regulator_set_voltage(vsup[i].consumer,
 					   cdc_vreg[i].min_uV,
 					   cdc_vreg[i].max_uV);
 		if (rc) {
 			dev_err(dev, "%s: set regulator voltage failed for %s, err:%d\n",
 				__func__, vsup[i].supply, rc);
-			goto err_supply;
+			i--;
+			goto err_config;
 		}
+		cdc_vreg[i].regulator = vsup[i].consumer;
 		rc = regulator_set_load(vsup[i].consumer,
 					cdc_vreg[i].optimum_uA);
 		if (rc < 0) {
 			dev_err(dev, "%s: set regulator optimum mode failed for %s, err:%d\n",
 				__func__, vsup[i].supply, rc);
-			goto err_supply;
+			goto err_config;
 		}
 	}
 
@@ -758,6 +762,15 @@ int msm_cdc_init_supplies_v2(struct device *dev,
 
 	return 0;
 
+err_config:
+	for (; i >= 0; i--) {
+		if (regulator_count_voltages(vsup[i].consumer) < 0 ||
+		    (cdc_vreg[i].ondemand && vote_regulator_on_demand))
+			continue;
+		regulator_set_load(vsup[i].consumer, 0);
+		regulator_set_voltage(vsup[i].consumer, 0, INT_MAX);
+		cdc_vreg[i].regulator = NULL;
+	}
 err_supply:
 	return rc;
 }
