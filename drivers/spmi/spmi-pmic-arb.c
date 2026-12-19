@@ -143,6 +143,7 @@ struct apid_data {
  * @irq:		PMIC ARB interrupt.
  * @ee:			the current Execution Environment
  * @bus_instance:	on v7: 0 = primary SPMI bus, 1 = secondary SPMI bus
+ * @ctwo_pm8010_id_quirk: report known CTWO PVT PM8010 type read failures without a stack dump
  * @min_apid:		minimum APID (used for bounding IRQ search)
  * @max_apid:		maximum APID
  * @base_apid:		on v7: minimum APID associated with the particular SPMI
@@ -174,6 +175,7 @@ struct spmi_pmic_arb {
 	u8			ee;
 	u32			bus_instance;
 	u8			mid;
+	bool			ctwo_pm8010_id_quirk;
 	u16			min_apid;
 	u16			max_apid;
 	u16			base_apid;
@@ -278,7 +280,7 @@ static void pmic_arb_write_data(struct spmi_pmic_arb *pmic_arb, const u8 *buf,
 
 static int pmic_arb_wait_for_done(struct spmi_controller *ctrl,
 				  void __iomem *base, u8 sid, u16 addr,
-				  enum pmic_arb_channel ch_type)
+				  enum pmic_arb_channel ch_type, bool pmic_type_read)
 {
 	struct spmi_pmic_arb *pmic_arb = spmi_controller_get_drvdata(ctrl);
 	u32 status = 0;
@@ -304,9 +306,13 @@ static int pmic_arb_wait_for_done(struct spmi_controller *ctrl,
 			}
 
 			if (status & PMIC_ARB_STATUS_FAILURE) {
+				bool known_id_failure = pmic_arb->ctwo_pm8010_id_quirk &&
+					pmic_type_read && (sid == 0x0c || sid == 0x0d) &&
+					status == (PMIC_ARB_STATUS_DONE | PMIC_ARB_STATUS_FAILURE);
+
 				dev_err(&ctrl->dev, "%s: %#x %#x: transaction failed (%#x)\n",
 					__func__, sid, addr, status);
-				WARN_ON(1);
+				WARN_ON(!known_id_failure);
 				return -EIO;
 			}
 
@@ -345,7 +351,7 @@ pmic_arb_non_data_cmd_v1(struct spmi_controller *ctrl, u8 opc, u8 sid)
 	raw_spin_lock_irqsave(&pmic_arb->lock, flags);
 	pmic_arb_base_write(pmic_arb, offset + PMIC_ARB_CMD, cmd);
 	rc = pmic_arb_wait_for_done(ctrl, pmic_arb->wr_base, sid, 0,
-				    PMIC_ARB_CHANNEL_RW);
+				    PMIC_ARB_CHANNEL_RW, false);
 	raw_spin_unlock_irqrestore(&pmic_arb->lock, flags);
 
 	return rc;
@@ -406,7 +412,7 @@ static int pmic_arb_fmt_read_cmd(struct spmi_pmic_arb *pmic_arb, u8 opc, u8 sid,
 
 static int pmic_arb_read_cmd_unlocked(struct spmi_controller *ctrl, u32 cmd,
 				      u32 offset, u8 sid, u16 addr, u8 *buf,
-				      size_t len)
+				      size_t len, bool pmic_type_read)
 {
 	struct spmi_pmic_arb *pmic_arb = spmi_controller_get_drvdata(ctrl);
 	u8 bc = len - 1;
@@ -414,7 +420,7 @@ static int pmic_arb_read_cmd_unlocked(struct spmi_controller *ctrl, u32 cmd,
 
 	pmic_arb_set_rd_cmd(pmic_arb, offset + PMIC_ARB_CMD, cmd);
 	rc = pmic_arb_wait_for_done(ctrl, pmic_arb->rd_base, sid, addr,
-				    PMIC_ARB_CHANNEL_OBS);
+				    PMIC_ARB_CHANNEL_OBS, pmic_type_read);
 	if (rc)
 		return rc;
 
@@ -441,7 +447,8 @@ static int pmic_arb_read_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 		return rc;
 
 	raw_spin_lock_irqsave(&pmic_arb->lock, flags);
-	rc = pmic_arb_read_cmd_unlocked(ctrl, cmd, offset, sid, addr, buf, len);
+	rc = pmic_arb_read_cmd_unlocked(ctrl, cmd, offset, sid, addr, buf, len,
+					opc == SPMI_CMD_EXT_READL && addr == 0x0104 && len == 1);
 	raw_spin_unlock_irqrestore(&pmic_arb->lock, flags);
 
 	return rc;
@@ -500,7 +507,7 @@ static int pmic_arb_write_cmd_unlocked(struct spmi_controller *ctrl, u32 cmd,
 	/* Start the transaction */
 	pmic_arb_base_write(pmic_arb, offset + PMIC_ARB_CMD, cmd);
 	return pmic_arb_wait_for_done(ctrl, pmic_arb->wr_base, sid, addr,
-				      PMIC_ARB_CHANNEL_RW);
+				      PMIC_ARB_CHANNEL_RW, false);
 }
 
 static int pmic_arb_write_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
@@ -545,7 +552,7 @@ static int pmic_arb_masked_write(struct spmi_controller *ctrl, u8 sid, u16 addr,
 
 	raw_spin_lock_irqsave(&pmic_arb->lock, flags);
 	rc = pmic_arb_read_cmd_unlocked(ctrl, read_cmd, read_offset, sid, addr,
-					temp, len);
+					temp, len, false);
 	if (rc)
 		goto done;
 
@@ -1697,6 +1704,23 @@ error:
 static void spmi_pmic_arb_debugfs_init(struct spmi_pmic_arb *pmic_arb) { }
 #endif
 
+static bool pmic_arb_is_ctwo_pvt(void)
+{
+	struct device_node *chosen;
+	const char *model;
+	u32 hwrev;
+	int ret;
+
+	if (of_property_read_string(of_root, "model", &model) || strcmp(model, "ctwo"))
+		return false;
+
+	chosen = of_find_node_by_path("/chosen");
+	ret = of_property_read_u32(chosen, "linux,hwrev", &hwrev);
+	of_node_put(chosen);
+
+	return !ret && hwrev == 0xc000;
+}
+
 static int spmi_pmic_arb_probe(struct platform_device *pdev)
 {
 	struct spmi_pmic_arb *pmic_arb;
@@ -1917,6 +1941,8 @@ static int spmi_pmic_arb_probe(struct platform_device *pdev)
 	}
 
 	pmic_arb->ee = ee;
+	pmic_arb->ctwo_pm8010_id_quirk = hw_ver == 0x70010000 && !ee &&
+					!pmic_arb->bus_instance && pmic_arb_is_ctwo_pvt();
 
 	pmic_arb->mid = EINVAL;
 	err = of_property_read_u32(pdev->dev.of_node, "qcom,mid", &mid);
