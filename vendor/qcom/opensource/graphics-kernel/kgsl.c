@@ -5204,10 +5204,6 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 
 	sched_set_fifo(device->events_worker->task);
 
-	status = kgsl_reclaim_init();
-	if (status)
-		goto error_pwrctrl_close;
-
 	rwlock_init(&device->context_lock);
 	spin_lock_init(&device->submit_lock);
 
@@ -5278,8 +5274,6 @@ void kgsl_core_exit(void)
 
 	kgsl_events_exit();
 	kgsl_core_debugfs_close();
-
-	kgsl_reclaim_close();
 
 	/*
 	 * We call device_unregister()

@@ -1465,6 +1465,8 @@ static int adreno_bind(struct device *dev)
 		return PTR_ERR(gpucore);
 
 	ret = gpucore->gpudev->probe(pdev, chipid, gpucore);
+	if (!ret)
+		ret = kgsl_reclaim_init();
 
 	if (!ret) {
 		struct kgsl_device *device = dev_get_drvdata(dev);
@@ -1495,6 +1497,8 @@ static void adreno_unbind(struct device *dev)
 	/* Return if cleanup happens in adreno_device_probe */
 	if (!device->pdev)
 		return;
+
+	kgsl_reclaim_close();
 
 	if (device->pdev_loaded) {
 		srcu_cleanup_notifier_head(&device->nh);
@@ -1595,7 +1599,7 @@ static int adreno_pm_resume(struct device *dev)
 	ops->pm_resume(adreno_dev);
 	mutex_unlock(&device->mutex);
 
-	kgsl_reclaim_start();
+	kgsl_reclaim_resume();
 	return 0;
 }
 
@@ -1623,6 +1627,7 @@ static int adreno_pm_suspend(struct device *dev)
 	adreno_dev = ADRENO_DEVICE(device);
 	ops = ADRENO_POWER_OPS(adreno_dev);
 
+	kgsl_reclaim_suspend();
 	mutex_lock(&device->mutex);
 	status = ops->pm_suspend(adreno_dev);
 
@@ -1633,8 +1638,10 @@ static int adreno_pm_suspend(struct device *dev)
 
 	mutex_unlock(&device->mutex);
 
-	if (status)
+	if (status) {
+		kgsl_reclaim_resume();
 		return status;
+	}
 
 	/*
 	 * When the device enters in suspend state, the CX can be collapsed causing
@@ -1642,7 +1649,6 @@ static int adreno_pm_suspend(struct device *dev)
 	 * flag to ensure that the CX timer is reseeded during resume.
 	 */
 	clear_bit(ADRENO_DEVICE_CX_TIMER_INITIALIZED, &adreno_dev->priv);
-	kgsl_reclaim_close();
 	kthread_flush_worker(device->events_worker);
 	flush_workqueue(kgsl_driver.lockless_workqueue);
 
@@ -3732,11 +3738,15 @@ static int adreno_hibernation_suspend(struct device *dev)
 	adreno_dev = ADRENO_DEVICE(device);
 	ops = ADRENO_POWER_OPS(adreno_dev);
 
+	kgsl_reclaim_suspend();
 	mutex_lock(&device->mutex);
 
 	status = ops->pm_suspend(adreno_dev);
-	if (status)
-		goto err;
+	if (status) {
+		mutex_unlock(&device->mutex);
+		kgsl_reclaim_resume();
+		return status;
+	}
 
 	/*
 	 * When the device enters in hibernation state, the CX will be collapsed causing
@@ -3753,7 +3763,7 @@ static int adreno_hibernation_suspend(struct device *dev)
 	adreno_zap_shader_unload(adreno_dev);
 	status = adreno_secure_pt_hibernate(adreno_dev);
 
-err:
+	/* After a successful power suspend, only resume may restart reclaim. */
 	mutex_unlock(&device->mutex);
 	return status;
 }
@@ -3797,6 +3807,8 @@ static int adreno_hibernation_resume(struct device *dev)
 
 err:
 	mutex_unlock(&device->mutex);
+	if (!ret)
+		kgsl_reclaim_resume();
 	return ret;
 }
 

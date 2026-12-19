@@ -4,6 +4,7 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/bitmap.h>
 #include <linux/kthread.h>
 #include <linux/notifier.h>
 #include <linux/pagevec.h>
@@ -27,9 +28,22 @@ static u32 kgsl_reclaim_max_page_limit = 7680;
 /* Setting this to 0 means we reclaim pages as specified in shrinker call */
 static u32 kgsl_nr_to_scan;
 
-struct work_struct reclaim_work;
+/* Stock uses bits 0..11 of a nonzero value in units of 256 pages. */
+#define RECLAIM_ALL_BUDGETS	BIT(12)
 
-static atomic_t kgsl_nr_to_reclaim;
+static void kgsl_reclaim_background_work(struct work_struct *work);
+static DECLARE_WORK(reclaim_work, kgsl_reclaim_background_work);
+static DEFINE_SPINLOCK(request_lock);
+/* Count individual passes without allocating memory in reclaim or sysfs. */
+static u64 manual_count[RECLAIM_ALL_BUDGETS];
+static DECLARE_BITMAP(manual_pending, RECLAIM_ALL_BUDGETS);
+static unsigned int next_budget;
+static u32 shrink_pages;
+static bool reclaim_running;
+/* Serializes queue activation and draining; producers never take this mutex. */
+static DEFINE_MUTEX(reclaim_lifecycle_lock);
+static bool reclaim_initialized;
+static bool reclaim_suspended;
 
 static int kgsl_memdesc_get_reclaimed_pages(struct kgsl_mem_entry *entry)
 {
@@ -184,31 +198,37 @@ void kgsl_reclaim_proc_sysfs_init(struct kgsl_process_private *process)
 ssize_t kgsl_proc_max_reclaim_limit_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
-	int ret;
+	u32 value;
+	int ret = kstrtou32(buf, 0, &value);
 
-	ret = kstrtou32(buf, 0, &kgsl_reclaim_max_page_limit);
-	return ret ? ret : count;
+	if (ret)
+		return ret;
+	WRITE_ONCE(kgsl_reclaim_max_page_limit, value);
+	return count;
 }
 
 ssize_t kgsl_proc_max_reclaim_limit_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
-	return scnprintf(buf, PAGE_SIZE, "%d\n", kgsl_reclaim_max_page_limit);
+	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(kgsl_reclaim_max_page_limit));
 }
 
 ssize_t kgsl_nr_to_scan_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
-	int ret;
+	u32 value;
+	int ret = kstrtou32(buf, 0, &value);
 
-	ret = kstrtou32(buf, 0, &kgsl_nr_to_scan);
-	return ret ? ret : count;
+	if (ret)
+		return ret;
+	WRITE_ONCE(kgsl_nr_to_scan, value);
+	return count;
 }
 
 ssize_t kgsl_nr_to_scan_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
-	return scnprintf(buf, PAGE_SIZE, "%d\n", kgsl_nr_to_scan);
+	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(kgsl_nr_to_scan));
 }
 
 static void kgsl_release_page_vec(struct pagevec *pvec)
@@ -233,9 +253,10 @@ static u32 kgsl_reclaim_process(struct kgsl_process_private *process,
 		return 0;
 
 	while (remaining) {
+		u32 limit = READ_ONCE(kgsl_reclaim_max_page_limit);
+		u32 unpinned = atomic_read(&process->unpinned_page_count);
 
-		if (atomic_read(&process->unpinned_page_count) >=
-				kgsl_reclaim_max_page_limit)
+		if (unpinned >= limit)
 			break;
 
 		/* Abort reclaim if process submitted work. */
@@ -274,8 +295,7 @@ static u32 kgsl_reclaim_process(struct kgsl_process_private *process,
 			continue;
 		}
 
-		if ((atomic_read(&process->unpinned_page_count) +
-			memdesc->page_count) > kgsl_reclaim_max_page_limit) {
+		if (memdesc->page_count > limit - unpinned) {
 			kgsl_mem_entry_put(entry);
 			next++;
 			continue;
@@ -336,9 +356,9 @@ static u32 kgsl_reclaim_process(struct kgsl_process_private *process,
 	return (pages_to_reclaim - remaining);
 }
 
-static void kgsl_reclaim_background_work(struct work_struct *work)
+static void kgsl_reclaim_background_pages(u32 nr_pages)
 {
-	u32 bg_proc = 0, nr_pages = atomic_read(&kgsl_nr_to_reclaim);
+	u32 bg_proc = 0;
 	u64 pp_nr_pages;
 	struct list_head kgsl_reclaim_process_list;
 	struct kgsl_process_private *process, *next;
@@ -371,19 +391,82 @@ static void kgsl_reclaim_background_work(struct work_struct *work)
 	}
 }
 
+static void kgsl_reclaim_background_work(struct work_struct *work)
+{
+	unsigned int budget;
+	u32 pages;
+
+	spin_lock(&request_lock);
+	while (reclaim_running) {
+		budget = find_next_bit_wrap(manual_pending, RECLAIM_ALL_BUDGETS, next_budget);
+		pages = shrink_pages;
+		if (budget == RECLAIM_ALL_BUDGETS && !pages)
+			break;
+
+		shrink_pages = 0;
+		if (budget < RECLAIM_ALL_BUDGETS) {
+			if (!--manual_count[budget])
+				__clear_bit(budget, manual_pending);
+			next_budget = (budget + 1) % RECLAIM_ALL_BUDGETS;
+		}
+		spin_unlock(&request_lock);
+
+		if (pages)
+			kgsl_reclaim_background_pages(pages);
+		if (budget < RECLAIM_ALL_BUDGETS)
+			kgsl_reclaim_background_pages(budget << 8);
+		cond_resched();
+
+		spin_lock(&request_lock);
+	}
+	spin_unlock(&request_lock);
+}
+
+static ssize_t reclaim_all_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	unsigned int value;
+	int ret = kstrtouint(buf, 0, &value);
+
+	if (ret)
+		return ret;
+	if (value) {
+		unsigned int budget = value & (RECLAIM_ALL_BUDGETS - 1);
+
+		spin_lock(&request_lock);
+		manual_count[budget]++;
+		__set_bit(budget, manual_pending);
+		if (reclaim_running)
+			kgsl_schedule_work(&reclaim_work);
+		spin_unlock(&request_lock);
+	}
+	return count;
+}
+static DEVICE_ATTR_WO(reclaim_all);
+
 /* Shrinker callback functions */
 static unsigned long
 kgsl_reclaim_shrink_scan_objects(struct shrinker *shrinker,
 		struct shrink_control *sc)
 {
+	u32 pages = READ_ONCE(kgsl_nr_to_scan);
+
 	if (!current_is_kswapd())
 		return 0;
 
-	atomic_set(&kgsl_nr_to_reclaim, kgsl_nr_to_scan ?
-					kgsl_nr_to_scan : sc->nr_to_scan);
-	kgsl_schedule_work(&reclaim_work);
+	if (!pages)
+		pages = min_t(unsigned long, sc->nr_to_scan, U32_MAX);
 
-	return atomic_read(&kgsl_nr_to_reclaim);
+	spin_lock(&request_lock);
+	/* Let vmscan defer this scan while the previous one is still pending. */
+	if (!reclaim_running || shrink_pages) {
+		spin_unlock(&request_lock);
+		return SHRINK_STOP;
+	}
+	shrink_pages = pages;
+	kgsl_schedule_work(&reclaim_work);
+	spin_unlock(&request_lock);
+	return pages;
 }
 
 static unsigned long
@@ -392,15 +475,17 @@ kgsl_reclaim_shrink_count_objects(struct shrinker *shrinker,
 {
 	struct kgsl_process_private *process;
 	unsigned long count_reclaimable = 0;
+	u32 limit = READ_ONCE(kgsl_reclaim_max_page_limit);
 
-	if (!current_is_kswapd())
+	if (!current_is_kswapd() || !READ_ONCE(reclaim_running))
 		return 0;
 
 	read_lock(&kgsl_driver.proclist_lock);
 	list_for_each_entry(process, &kgsl_driver.process_list, list) {
-		if (!test_bit(KGSL_PROC_STATE, &process->state))
-			count_reclaimable += kgsl_reclaim_max_page_limit -
-				atomic_read(&process->unpinned_page_count);
+		u32 unpinned = atomic_read(&process->unpinned_page_count);
+
+		if (!test_bit(KGSL_PROC_STATE, &process->state) && unpinned < limit)
+			count_reclaimable += limit - unpinned;
 	}
 	read_unlock(&kgsl_driver.proclist_lock);
 
@@ -424,7 +509,16 @@ void kgsl_reclaim_proc_private_init(struct kgsl_process_private *process)
 	atomic_set(&process->unpinned_page_count, 0);
 }
 
-int kgsl_reclaim_start(void)
+static void kgsl_reclaim_enable(void)
+{
+	spin_lock(&request_lock);
+	WRITE_ONCE(reclaim_running, true);
+	if (shrink_pages || !bitmap_empty(manual_pending, RECLAIM_ALL_BUDGETS))
+		kgsl_schedule_work(&reclaim_work);
+	spin_unlock(&request_lock);
+}
+
+int kgsl_reclaim_init(void)
 {
 	int ret;
 
@@ -435,27 +529,59 @@ int kgsl_reclaim_start(void)
 	ret = register_shrinker(&kgsl_reclaim_shrinker);
 #endif
 	if (ret)
-		pr_err("kgsl: reclaim: Failed to register shrinker\n");
-
-	return ret;
-}
-
-int kgsl_reclaim_init(void)
-{
-	int ret = kgsl_reclaim_start();
-
-	if (ret)
 		return ret;
 
-	INIT_WORK(&reclaim_work, kgsl_reclaim_background_work);
+	ret = device_create_file(&kgsl_driver.virtdev, &dev_attr_reclaim_all);
+	if (ret) {
+		unregister_shrinker(&kgsl_reclaim_shrinker);
+		return ret;
+	}
 
+	mutex_lock(&reclaim_lifecycle_lock);
+	reclaim_initialized = true;
+	if (!reclaim_suspended)
+		kgsl_reclaim_enable();
+	mutex_unlock(&reclaim_lifecycle_lock);
 	return 0;
+}
+
+void kgsl_reclaim_resume(void)
+{
+	mutex_lock(&reclaim_lifecycle_lock);
+	reclaim_suspended = false;
+	if (reclaim_initialized)
+		kgsl_reclaim_enable();
+	mutex_unlock(&reclaim_lifecycle_lock);
+}
+
+void kgsl_reclaim_suspend(void)
+{
+	mutex_lock(&reclaim_lifecycle_lock);
+	reclaim_suspended = true;
+	spin_lock(&request_lock);
+	WRITE_ONCE(reclaim_running, false);
+	spin_unlock(&request_lock);
+	cancel_work_sync(&reclaim_work);
+	mutex_unlock(&reclaim_lifecycle_lock);
 }
 
 void kgsl_reclaim_close(void)
 {
-	/* Unregister shrinker */
-	unregister_shrinker(&kgsl_reclaim_shrinker);
+	mutex_lock(&reclaim_lifecycle_lock);
+	if (!reclaim_initialized)
+		goto unlock;
 
-	cancel_work_sync(&reclaim_work);
+	device_remove_file(&kgsl_driver.virtdev, &dev_attr_reclaim_all);
+	unregister_shrinker(&kgsl_reclaim_shrinker);
+	/* Finish accepted work while the device is still usable. */
+	flush_work(&reclaim_work);
+	WRITE_ONCE(reclaim_running, false);
+	/* Deferred requests cannot carry over to a different device binding. */
+	bitmap_zero(manual_pending, RECLAIM_ALL_BUDGETS);
+	memset(manual_count, 0, sizeof(manual_count));
+	shrink_pages = 0;
+	reclaim_initialized = false;
+	reclaim_suspended = false;
+unlock:
+	mutex_unlock(&reclaim_lifecycle_lock);
 }
