@@ -147,13 +147,12 @@ struct qcom_cpuss_stats {
 
 struct qcom_target_info {
 	struct platform_device *pdev;
-	int ncpu;
+	u32 ncpu;
 	phys_addr_t per_cpu_lpm_cfg[MAX_POSSIBLE_CPUS];
-	u32 per_cpu_lpm_cfg_size[MAX_POSSIBLE_CPUS];
 	phys_addr_t apss_seq_mem_base;
-	u32 apss_seq_mem_size;
+	resource_size_t apss_seq_mem_size;
+	void __iomem *apss_seq_mem;
 	phys_addr_t l3_seq_lpm_cfg;
-	u32 l3_seq_lpm_size;
 	u32 *offsets;
 	u8 cpu_pcpu_map[MAX_POSSIBLE_CPUS];
 	struct qcom_cpuss_stats complete_stats;
@@ -365,8 +364,8 @@ static ssize_t qcom_cpuss_reset_clear_lpm_residency(phys_addr_t addr, u32 new_va
 
 	return 0;
 error:
-	pr_err("Cannot reset lpm hw count and residency\n");
-	return -EINVAL;
+	pr_err("Cannot reset LPM count or residency at %pa: %d\n", &addr, ret);
+	return ret;
 }
 
 static bool check_val(const char __user *in, size_t count)
@@ -443,21 +442,30 @@ static const struct file_operations qcom_cpuss_stats_reset_fops = {
 	.write		= qcom_cpuss_stats_reset_write,
 };
 
-static int store_stats_data(struct qcom_target_info *t_info, char *str,
-			     void __iomem *reg)
+static int create_counter_file(struct qcom_target_info *t_info, struct dentry *parent,
+			       const char *name, const char *stats_name, int offset)
 {
-	struct qcom_cpuss_stats *store_stats_data;
+	struct qcom_cpuss_stats *data;
+	struct dentry *file;
 
-	store_stats_data = devm_kzalloc(&t_info->pdev->dev, sizeof(*store_stats_data),
-					GFP_KERNEL);
-	if (!store_stats_data)
+	if (offset < 0)
+		return offset;
+	if (offset + sizeof(u64) > t_info->apss_seq_mem_size)
+		return dev_err_probe(&t_info->pdev->dev, -EINVAL,
+				     "%s counter outside sequence memory at offset %#x\n",
+				     stats_name, offset);
+
+	data = devm_kzalloc(&t_info->pdev->dev, sizeof(*data), GFP_KERNEL);
+	if (!data)
 		return -ENOMEM;
 
-	store_stats_data->reg = reg;
-	strscpy(store_stats_data->mode_name, str,
-		sizeof(store_stats_data->mode_name));
+	data->reg = t_info->apss_seq_mem + offset;
+	file = debugfs_create_file(name, 0444, parent, data->reg, &qcom_cpuss_sleep_stats_fops);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
 
-	list_add_tail(&store_stats_data->node, &t_info->complete_stats.node);
+	strscpy(data->mode_name, stats_name, sizeof(data->mode_name));
+	list_add_tail(&data->node, &t_info->complete_stats.node);
 
 	return 0;
 }
@@ -465,37 +473,24 @@ static int store_stats_data(struct qcom_target_info *t_info, char *str,
 static int qcom_cpuss_sleep_stats_create_cpu_debugfs(struct qcom_target_info *t_info,
 					     u8 cpu, u32 lpm_cfg)
 {
-	void __iomem *reg, *base;
-	struct platform_device *pdev = t_info->pdev;
-	u32 offset;
-	int bit, ret;
+	int offset, bit, ret;
 	char cpu_name[CPUNAME_SZ] = {0}, stats_name[STATS_NAME_SZ] = {0}, *state;
 
 	snprintf(cpu_name, sizeof(cpu_name), "pcpu%u", cpu);
 	t_info->cpu_dir[cpu] = debugfs_create_dir(cpu_name,
 						  t_info->stats_rootdir);
-
-	base = devm_ioremap(&pdev->dev, t_info->apss_seq_mem_base,
-			    t_info->apss_seq_mem_size);
-	if (!base)
-		return -ENOMEM;
+	if (IS_ERR(t_info->cpu_dir[cpu]))
+		return PTR_ERR(t_info->cpu_dir[cpu]);
 
 	for (bit = 0; bit < MAX_CPU_LPM_BITS; bit++) {
 		if (lpm_cfg & BIT(bit)) {
 			offset = get_cpu_lpm_read_offset(cpu, BIT(bit), t_info->offsets);
-			if (offset == -EINVAL)
-				return offset;
-
-			reg = base + offset;
 			state = get_str_cpu_lpm_state(1 << bit);
 			if (state) {
-				debugfs_create_file(state, 0444,
-						    t_info->cpu_dir[cpu],
-						    (void *) reg,
-						    &qcom_cpuss_sleep_stats_fops);
 				snprintf(stats_name, sizeof(stats_name),
 					 "pcpu%u: %s", cpu, state);
-				ret = store_stats_data(t_info, stats_name, reg);
+				ret = create_counter_file(t_info, t_info->cpu_dir[cpu],
+							  state, stats_name, offset);
 				if (ret)
 					return ret;
 			}
@@ -508,35 +503,20 @@ static int qcom_cpuss_sleep_stats_create_cpu_debugfs(struct qcom_target_info *t_
 static int qcom_cpuss_sleep_stats_create_cluster_debugfs(struct qcom_target_info *t_info,
 						u32 cl_cfg)
 {
-	void __iomem *reg, *base;
-	struct platform_device *pdev = t_info->pdev;
-	u32 offset;
-	int bit, ret;
+	int offset, bit, ret;
 	char *state;
 
 	t_info->cl_rootdir = debugfs_create_dir("L3", t_info->stats_rootdir);
-	if (!t_info->cl_rootdir)
-		return -ENOMEM;
-
-	base = devm_ioremap(&pdev->dev, t_info->apss_seq_mem_base,
-			    t_info->apss_seq_mem_size);
-	if (!base)
-		return -ENOMEM;
+	if (IS_ERR(t_info->cl_rootdir))
+		return PTR_ERR(t_info->cl_rootdir);
 
 	for (bit = 0; bit < MAX_CL_LPM_BITS; bit++) {
 		if (cl_cfg & BIT(bit)) {
 			offset = get_cl_lpm_read_offset(t_info->ncpu, BIT(bit), t_info->offsets);
-			if (offset == -EINVAL)
-				return offset;
-
-			reg = base + offset;
 			state = get_str_cl_lpm_state(1 << bit);
 			if (state) {
-				debugfs_create_file(state, 0444,
-						    t_info->cl_rootdir,
-						    (void *) reg,
-						    &qcom_cpuss_sleep_stats_fops);
-				ret = store_stats_data(t_info, state, reg);
+				ret = create_counter_file(t_info, t_info->cl_rootdir,
+							  state, state, offset);
 				if (ret)
 					return ret;
 			}
@@ -549,33 +529,18 @@ static int qcom_cpuss_sleep_stats_create_cluster_debugfs(struct qcom_target_info
 static int qcom_cpuss_sleep_stats_create_cpu_residency_debugfs(struct qcom_target_info *t_info,
 						u8 cpu, u32 residency_cfg)
 {
-	void __iomem *reg, *base;
-	struct platform_device *pdev = t_info->pdev;
-	u32 offset;
-	int bit, ret;
+	int offset, bit, ret;
 	char stats_name[STATS_NAME_SZ] = {0}, *state;
-
-	base = devm_ioremap(&pdev->dev, t_info->apss_seq_mem_base,
-			    t_info->apss_seq_mem_size);
-	if (!base)
-		return -ENOMEM;
 
 	for (bit = 0; bit < MAX_CPU_RESIDENCY_BITS; bit += 2) {
 		if (residency_cfg & BIT(bit)) {
 			offset = get_cpu_residency_read_offset(cpu, BIT(bit), t_info->offsets);
-			if (offset == -EINVAL)
-				return offset;
-
-			reg = base + offset;
 			state = get_str_cpu_res(1 << bit);
 			if (state) {
-				debugfs_create_file(state, 0444,
-						    t_info->cpu_dir[cpu],
-						    (void *) reg,
-						    &qcom_cpuss_sleep_stats_fops);
 				snprintf(stats_name, sizeof(stats_name),
 					 "pcpu%u: %s", cpu, state);
-				ret = store_stats_data(t_info, stats_name, reg);
+				ret = create_counter_file(t_info, t_info->cpu_dir[cpu],
+							  state, stats_name, offset);
 				if (ret)
 					return ret;
 			}
@@ -588,40 +553,29 @@ static int qcom_cpuss_sleep_stats_create_cpu_residency_debugfs(struct qcom_targe
 static int qcom_cpuss_sleep_stats_create_cl_residency_debugfs(struct qcom_target_info *t_info,
 						u32 cl_residency_cfg)
 {
-	void __iomem *reg;
-	struct platform_device *pdev = t_info->pdev;
-	u32 offset;
-	int bit, ret;
+	int offset, bit, ret;
 	char *state;
 
 	for (bit = 0; bit < MAX_CL_RESIDENCY_BITS; bit += 2) {
 		if (cl_residency_cfg & BIT(bit)) {
 			offset = get_cl_residency_read_offset(t_info->ncpu,
 							      BIT(bit), t_info->offsets);
-			if (offset == -EINVAL)
-				return offset;
-
-		reg = devm_ioremap(&pdev->dev, t_info->apss_seq_mem_base +
-				   offset, 0x4);
-		if (!reg)
-			return -ENOMEM;
-		state = get_str_cl_res(1 << bit);
-		if (state) {
-			debugfs_create_file(state, 0444, t_info->cl_rootdir,
-					    (void *) reg,
-					    &qcom_cpuss_sleep_stats_fops);
-			ret = store_stats_data(t_info, state, reg);
-			if (ret)
-				return ret;
-		}
+			state = get_str_cl_res(1 << bit);
+			if (state) {
+				ret = create_counter_file(t_info, t_info->cl_rootdir,
+							  state, state, offset);
+				if (ret)
+					return ret;
+			}
 		}
 	}
 
 	return 0;
 }
 
-static int qcom_cpuss_read_lpm_and_residency_cfg_informaion(struct qcom_target_info *t_info)
+static int qcom_cpuss_read_lpm_and_residency_cfg_information(struct qcom_target_info *t_info)
 {
+	struct device *dev = &t_info->pdev->dev;
 	u32 val;
 	u8 i, j;
 	int ret;
@@ -636,7 +590,8 @@ static int qcom_cpuss_read_lpm_and_residency_cfg_informaion(struct qcom_target_i
 		addr = t_info->per_cpu_lpm_cfg[j];
 		ret = qcom_scm_io_readl(addr, &val);
 		if (ret)
-			return -EINVAL;
+			return dev_err_probe(dev, ret, "pcpu%u LPM config read at %pa\n",
+					     i, &addr);
 
 		ret = qcom_cpuss_sleep_stats_create_cpu_debugfs(t_info, i, val);
 		if (ret)
@@ -646,7 +601,8 @@ static int qcom_cpuss_read_lpm_and_residency_cfg_informaion(struct qcom_target_i
 		addr += (t_info->offsets[APSS_CPU_LPM_RESIDENCY_CNTR_CFG_n] + OFFSET_4BYTES * i);
 		ret = qcom_scm_io_readl(addr, &val);
 		if (ret)
-			return -EINVAL;
+			return dev_err_probe(dev, ret, "pcpu%u residency config read at %pa\n",
+					     i, &addr);
 
 		ret = qcom_cpuss_sleep_stats_create_cpu_residency_debugfs(t_info, i, val);
 		if (ret)
@@ -657,7 +613,8 @@ static int qcom_cpuss_read_lpm_and_residency_cfg_informaion(struct qcom_target_i
 	addr = t_info->l3_seq_lpm_cfg;
 	ret = qcom_scm_io_readl(addr, &val);
 	if (ret)
-		return -EINVAL;
+		return dev_err_probe(dev, ret, "L3 LPM config read at %pa\n",
+				     &addr);
 
 	ret = qcom_cpuss_sleep_stats_create_cluster_debugfs(t_info, val);
 	if (ret)
@@ -667,27 +624,47 @@ static int qcom_cpuss_read_lpm_and_residency_cfg_informaion(struct qcom_target_i
 	addr = t_info->apss_seq_mem_base + t_info->offsets[APSS_CL_LPM_RESIDENCY_CNTR_CFG];
 	ret = qcom_scm_io_readl(addr, &val);
 	if (ret)
-		return -EINVAL;
+		return dev_err_probe(dev, ret, "L3 residency config read at %pa\n",
+				     &addr);
 
 	ret = qcom_cpuss_sleep_stats_create_cl_residency_debugfs(t_info, val);
 
 	return ret;
 }
 
-static void get_mpidr_cpu(void *cpu)
+static int get_pcpu_id(unsigned int cpu, unsigned int *pcpu)
 {
-	u64 mpidr = read_cpuid_mpidr() & MPIDR_HWID_BITMASK;
+	struct device_node *node;
+	unsigned int thread;
+	u32 mpidr_low;
+	int cells, ret;
 
-	*((uint32_t *)cpu) = MPIDR_AFFINITY_LEVEL(mpidr, 1);
+	node = of_get_cpu_node(cpu, &thread);
+	if (!node)
+		return -ENODEV;
+
+	/* Aff1 is in the low cell of the matched thread's MPIDR. */
+	cells = of_n_addr_cells(node);
+	if (cells == 1 || cells == 2)
+		ret = of_property_read_u32_index(node, "reg", cells * (thread + 1) - 1,
+						 &mpidr_low);
+	else
+		ret = -EINVAL;
+	of_node_put(node);
+	if (!ret)
+		*pcpu = MPIDR_AFFINITY_LEVEL(mpidr_low, 1);
+
+	return ret;
 }
 
 static int qcom_cpuss_sleep_stats_probe(struct platform_device *pdev)
 {
 	int ret;
-	struct dentry *root_dir;
+	struct dentry *root_dir, *file;
 	struct qcom_target_info *t_info;
 	struct resource *res;
-	int cpu, pcpu;
+	unsigned int pcpu;
+	int cpu;
 
 	t_info = devm_kzalloc(&pdev->dev, sizeof(struct qcom_target_info),
 			      GFP_KERNEL);
@@ -696,16 +673,25 @@ static int qcom_cpuss_sleep_stats_probe(struct platform_device *pdev)
 
 	INIT_LIST_HEAD(&t_info->complete_stats.node);
 
-	root_dir = debugfs_create_dir("qcom_cpuss_sleep_stats", NULL);
-	t_info->stats_rootdir = root_dir;
 	t_info->pdev = pdev;
+
+	ret = of_property_read_u32(pdev->dev.of_node, "num-cpus", &t_info->ncpu);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "Cannot read num-cpus\n");
+	if (t_info->ncpu < MIN_POSSIBLE_CPUS || t_info->ncpu > MAX_POSSIBLE_CPUS)
+		return dev_err_probe(&pdev->dev, -EINVAL, "Invalid num-cpus %u\n", t_info->ncpu);
 
 	memset(t_info->cpu_pcpu_map, U8_MAX, MAX_POSSIBLE_CPUS);
 	/* Get cfg address for cpu/cluster */
 	for_each_possible_cpu(cpu) {
 		char reg_name[SEQ_LPM_STR_SZ] = {0};
 
-		smp_call_function_single(cpu, get_mpidr_cpu, &pcpu, true);
+		if (cpu >= t_info->ncpu)
+			break;
+		ret = get_pcpu_id(cpu, &pcpu);
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret,
+					     "CPU%d affinity lookup failed\n", cpu);
 		snprintf(reg_name, sizeof(reg_name), "seq_lpm_cntr_cfg_cpu%u",
 			 pcpu);
 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
@@ -713,15 +699,17 @@ static int qcom_cpuss_sleep_stats_probe(struct platform_device *pdev)
 		if (!res)
 			continue;
 
+		if (pcpu >= t_info->ncpu || resource_size(res) < sizeof(u32))
+			return dev_err_probe(&pdev->dev, -EINVAL, "Invalid %s resource %pr\n",
+					     reg_name, res);
 		t_info->cpu_pcpu_map[cpu] = pcpu;
 		t_info->per_cpu_lpm_cfg[cpu] = res->start;
-		t_info->per_cpu_lpm_cfg_size[cpu] = resource_size(res);
 	}
 
-	res =  platform_get_resource_byname(pdev, IORESOURCE_MEM,
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
 					    "apss_seq_mem_base");
 	if (!res)
-		return -ENODEV;
+		return dev_err_probe(&pdev->dev, -ENODEV, "Missing APSS sequence memory\n");
 
 	t_info->apss_seq_mem_base = res->start;
 	t_info->apss_seq_mem_size = resource_size(res);
@@ -729,38 +717,56 @@ static int qcom_cpuss_sleep_stats_probe(struct platform_device *pdev)
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
 					   "l3_seq_lpm_cntr_cfg");
 	if (!res)
-		return -ENODEV;
+		return dev_err_probe(&pdev->dev, -ENODEV, "Missing L3 LPM config\n");
+	if (resource_size(res) < sizeof(u32))
+		return dev_err_probe(&pdev->dev, -EINVAL, "Invalid L3 LPM config %pr\n", res);
 
 	t_info->l3_seq_lpm_cfg = res->start;
-	t_info->l3_seq_lpm_size = resource_size(res);
-
-	of_property_read_u32(pdev->dev.of_node, "num-cpus", &t_info->ncpu);
-	if (t_info->ncpu < MIN_POSSIBLE_CPUS ||  t_info->ncpu > MAX_POSSIBLE_CPUS)
-		return -EINVAL;
 
 	t_info->offsets = (u32 *)device_get_match_data(&pdev->dev);
 	if (!t_info->offsets)
 		return -ENODEV;
 
-	/*
-	 * Function to read cfgs register to know lpm stats per cpu/cluster and
-	 * create debugfs
-	 */
-	ret = qcom_cpuss_read_lpm_and_residency_cfg_informaion(t_info);
+	if (t_info->offsets[APSS_CL_LPM_RESIDENCY_CNTR_CFG] + sizeof(u32) >
+	    t_info->apss_seq_mem_size ||
+	    t_info->offsets[APSS_CPU_LPM_RESIDENCY_CNTR_CFG_n] + sizeof(u32) * t_info->ncpu >
+	    t_info->apss_seq_mem_size)
+		return dev_err_probe(&pdev->dev, -EINVAL,
+				     "Residency config outside sequence memory\n");
+
+	t_info->apss_seq_mem = devm_ioremap(&pdev->dev, t_info->apss_seq_mem_base,
+					    t_info->apss_seq_mem_size);
+	if (!t_info->apss_seq_mem)
+		return -ENOMEM;
+
+	root_dir = debugfs_create_dir("qcom_cpuss_sleep_stats", NULL);
+	if (IS_ERR(root_dir))
+		return PTR_ERR(root_dir);
+	t_info->stats_rootdir = root_dir;
+
+	ret = qcom_cpuss_read_lpm_and_residency_cfg_information(t_info);
 	if (ret)
-		return ret;
+		goto remove_debugfs;
 
-	debugfs_create_file("stats", 0444, root_dir,
-				(void *) &t_info->complete_stats.node,
-				&qcom_cpuss_all_stats_fops);
+	file = debugfs_create_file("stats", 0444, root_dir, &t_info->complete_stats.node,
+				   &qcom_cpuss_all_stats_fops);
+	if (IS_ERR(file)) {
+		ret = PTR_ERR(file);
+		goto remove_debugfs;
+	}
 
-	/* Debugfs to reset all LPM and residency */
 	mutex_init(&t_info->stats_reset_lock);
-	debugfs_create_file("reset", 0220, root_dir, (void *) t_info,
-			    &qcom_cpuss_stats_reset_fops);
+	file = debugfs_create_file("reset", 0220, root_dir, t_info, &qcom_cpuss_stats_reset_fops);
+	if (IS_ERR(file)) {
+		ret = PTR_ERR(file);
+		goto remove_debugfs;
+	}
 
 	platform_set_drvdata(pdev, root_dir);
+	return 0;
 
+remove_debugfs:
+	debugfs_remove_recursive(root_dir);
 	return ret;
 }
 
