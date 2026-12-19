@@ -825,6 +825,7 @@ struct actlr_setting {
 struct qsmmuv500_archdata {
 	struct arm_smmu_device		smmu;
 	struct list_head		tbus;
+	struct dentry			*tcu_testbus_dir;
 	struct actlr_setting		*actlrs;
 	u32				actlr_tbl_size;
 	struct work_struct		outstanding_tnx_work;
@@ -858,6 +859,9 @@ struct qsmmuv500_tbu_device {
 	spinlock_t			halt_lock;
 	u32				halt_count;
 	unsigned int			*irqs;
+	unsigned int			num_irqs;
+	struct dentry			*testbus_dir;
+	struct dentry			*capturebus_dir;
 };
 
 struct qsmmuv500_tbu_impl {
@@ -1314,7 +1318,7 @@ static struct qsmmuv500_tbu_device *qtb500_impl_init(struct qsmmuv500_tbu_device
 #endif
 	int ret;
 
-	qtb = devm_krealloc(dev, tbu, sizeof(*qtb), GFP_KERNEL);
+	qtb = devm_krealloc(dev, tbu, sizeof(*qtb), GFP_KERNEL | __GFP_ZERO);
 	if (!qtb)
 		return ERR_PTR(-ENOMEM);
 
@@ -1331,31 +1335,32 @@ static struct qsmmuv500_tbu_device *qtb500_impl_init(struct qsmmuv500_tbu_device
 	if (!res) {
 		dev_info(dev, "Unable to get the debugchain-base\n");
 		return ERR_PTR(-EINVAL);
-		goto end;
 	}
 
 	qtb->debugchain_base = devm_ioremap_resource(dev, res);
-	if (IS_ERR(qtb->debugchain_base)) {
+	if (qtb->debugchain_base == IOMEM_ERR_PTR(-EBUSY)) {
 		dev_info(dev, "devm_ioremap failure, overlapping regs\n");
 
 		/*
 		 * use ioremap for qtb's sharing same debug chain register space
 		 * for eg : sf and hf qtb's on mmnoc.
 		 */
-		qtb->debugchain_base = ioremap(res->start, resource_size(res));
-		if (IS_ERR(qtb->debugchain_base)) {
-			dev_err(dev, "unable to ioremap the debugchain-base\n");
-			return ERR_PTR(-EINVAL);
-		}
+		qtb->debugchain_base = devm_ioremap(dev, res->start, resource_size(res));
+		if (!qtb->debugchain_base)
+			return ERR_PTR(-ENOMEM);
 	}
 
-end:
+	if (IS_ERR(qtb->debugchain_base))
+		return ERR_CAST(qtb->debugchain_base);
 #endif
 	ttres = platform_get_resource_byname(pdev, IORESOURCE_MEM, "transactiontracker-base");
 	if (ttres) {
 		qtb->transactiontracker_base = devm_ioremap_resource(dev, ttres);
-		if (IS_ERR(qtb->transactiontracker_base))
-			dev_info(dev, "devm_ioremap failure for transaction tracker\n");
+		if (IS_ERR(qtb->transactiontracker_base)) {
+			dev_warn(dev, "transaction tracker unavailable: %pe\n",
+				 qtb->transactiontracker_base);
+			qtb->transactiontracker_base = NULL;
+		}
 	} else {
 		qtb->transactiontracker_base = NULL;
 		dev_info(dev, "Unable to get the transactiontracker-base\n");
@@ -1466,27 +1471,47 @@ out:
 static DEFINE_MUTEX(capture_reg_lock);
 static DEFINE_SPINLOCK(testbus_lock);
 
-__maybe_unused static struct dentry *get_iommu_debug_dir(void)
-{
-	struct dentry *iommu_debug_dir;
-	int ret;
+#if defined(CONFIG_ARM_SMMU_TESTBUS_DEBUGFS) || defined(CONFIG_ARM_SMMU_CAPTUREBUS_DEBUGFS)
+static DEFINE_MUTEX(qsmmuv500_debugfs_lock);
 
-	iommu_debug_dir = debugfs_lookup("iommu-debug", NULL);
-	if (IS_ERR_OR_NULL(iommu_debug_dir)) {
-		iommu_debug_dir = debugfs_create_dir("iommu-debug", NULL);
-		if (IS_ERR_OR_NULL(iommu_debug_dir)) {
-			ret = PTR_ERR(iommu_debug_dir);
-			pr_err_ratelimited("Unable to create iommu-debug directory, ret=%d\n",
-					ret);
-			return NULL;
-		}
-	}
-	return iommu_debug_dir;
+/* Return a referenced directory whether it already exists or we create it. */
+static struct dentry *qsmmuv500_debugfs_get_dir(const char *name, struct dentry *parent)
+{
+	struct dentry *dir = debugfs_lookup(name, parent);
+
+	if (dir)
+		return dir;
+
+	dir = debugfs_create_dir(name, parent);
+	return IS_ERR(dir) ? dir : dget(dir);
 }
 
-#ifdef CONFIG_ARM_SMMU_TESTBUS_DEBUGFS
-static struct dentry *debugfs_testbus_dir;
+static struct dentry *qsmmuv500_debugfs_dir(struct device *dev, const char *group)
+{
+	struct dentry *root, *parent, *dir;
 
+	mutex_lock(&qsmmuv500_debugfs_lock);
+	root = qsmmuv500_debugfs_get_dir("iommu-debug", NULL);
+	if (IS_ERR(root)) {
+		dir = root;
+		goto unlock;
+	}
+
+	parent = qsmmuv500_debugfs_get_dir(group, root);
+	if (IS_ERR(parent)) {
+		dir = parent;
+	} else {
+		dir = debugfs_create_dir(dev_name(dev), parent);
+		dput(parent);
+	}
+	dput(root);
+unlock:
+	mutex_unlock(&qsmmuv500_debugfs_lock);
+	return dir;
+}
+#endif
+
+#ifdef CONFIG_ARM_SMMU_TESTBUS_DEBUGFS
 static ssize_t arm_smmu_debug_debugchain_read(struct file *file,
 		char __user *ubuf, size_t count, loff_t *offset)
 
@@ -1561,7 +1586,7 @@ static ssize_t arm_smmu_debug_testbus_read(struct file *file,
 
 		struct arm_smmu_device *smmu = file->private_data;
 		struct qsmmuv500_archdata *data = to_qsmmuv500_archdata(smmu);
-		phys_addr_t phys_addr = smmu->phys_addr;
+		phys_addr_t phys_addr = smmu->ioaddr;
 		void __iomem *tcu_base = data->tcu_base;
 
 		arm_smmu_power_on(smmu->pwr);
@@ -1600,7 +1625,7 @@ static ssize_t arm_smmu_debug_tcu_testbus_sel_write(struct file *file,
 	struct arm_smmu_device *smmu = file->private_data;
 	struct qsmmuv500_archdata *data = to_qsmmuv500_archdata(smmu);
 	void __iomem *tcu_base = data->tcu_base;
-	phys_addr_t phys_addr = smmu->phys_addr;
+	phys_addr_t phys_addr = smmu->ioaddr;
 	char *comma;
 	char buf[100];
 	u64 sel, val;
@@ -1678,24 +1703,9 @@ static const struct file_operations arm_smmu_debug_tcu_testbus_fops = {
 
 static int qsmmuv500_tcu_testbus_init(struct arm_smmu_device *smmu)
 {
-	struct dentry *testbus_dir, *iommu_debug_dir;
+	struct dentry *testbus_dir;
 
-	iommu_debug_dir = get_iommu_debug_dir();
-	if (!iommu_debug_dir)
-		return 0;
-
-	if (!debugfs_testbus_dir) {
-		debugfs_testbus_dir = debugfs_create_dir("testbus",
-						       iommu_debug_dir);
-		if (IS_ERR(debugfs_testbus_dir)) {
-			pr_err_ratelimited("Couldn't create iommu/testbus debugfs directory\n");
-			return -ENODEV;
-		}
-	}
-
-	testbus_dir = debugfs_create_dir(dev_name(smmu->dev),
-				debugfs_testbus_dir);
-
+	testbus_dir = qsmmuv500_debugfs_dir(smmu->dev, "testbus");
 	if (IS_ERR(testbus_dir)) {
 		pr_err_ratelimited("Couldn't create iommu/testbus/%s debugfs directory\n",
 		       dev_name(smmu->dev));
@@ -1718,6 +1728,7 @@ static int qsmmuv500_tcu_testbus_init(struct arm_smmu_device *smmu)
 		goto err_rmdir;
 	}
 
+	to_qsmmuv500_archdata(smmu)->tcu_testbus_dir = testbus_dir;
 	return 0;
 err_rmdir:
 	debugfs_remove_recursive(testbus_dir);
@@ -1780,24 +1791,9 @@ static const struct file_operations arm_smmu_debug_tbu_testbus_fops = {
 
 static int qsmmuv500_tbu_testbus_init(struct qsmmuv500_tbu_device *tbu)
 {
-	struct dentry *testbus_dir, *iommu_debug_dir;
+	struct dentry *testbus_dir;
 
-	iommu_debug_dir = get_iommu_debug_dir();
-	if (!iommu_debug_dir)
-		return 0;
-
-	if (!debugfs_testbus_dir) {
-		debugfs_testbus_dir = debugfs_create_dir("testbus",
-						       iommu_debug_dir);
-		if (IS_ERR(debugfs_testbus_dir)) {
-			pr_err_ratelimited("Couldn't create iommu/testbus debugfs directory\n");
-			return -ENODEV;
-		}
-	}
-
-	testbus_dir = debugfs_create_dir(dev_name(tbu->dev),
-				debugfs_testbus_dir);
-
+	testbus_dir = qsmmuv500_debugfs_dir(tbu->dev, "testbus");
 	if (IS_ERR(testbus_dir)) {
 		pr_err_ratelimited("Couldn't create iommu/testbus/%s debugfs directory\n",
 		       dev_name(tbu->dev));
@@ -1820,6 +1816,7 @@ static int qsmmuv500_tbu_testbus_init(struct qsmmuv500_tbu_device *tbu)
 		goto err_rmdir;
 	}
 
+	tbu->testbus_dir = testbus_dir;
 	return 0;
 err_rmdir:
 	debugfs_remove_recursive(testbus_dir);
@@ -1985,6 +1982,7 @@ static const struct of_device_id qsmmuv500_tbu_of_match[] = {
 struct platform_driver qsmmuv500_tbu_driver = {
 	.driver	= {
 		.name		= "qsmmuv500-tbu",
+		.suppress_bind_attrs = true,
 		.of_match_table	= of_match_ptr(qsmmuv500_tbu_of_match),
 	},
 	.probe	= qsmmuv500_tbu_probe,
@@ -2539,27 +2537,11 @@ static const struct file_operations arm_smmu_debug_capturebus_filter_fops = {
 };
 
 #ifdef CONFIG_ARM_SMMU_CAPTUREBUS_DEBUGFS
-static struct dentry *debugfs_capturebus_dir;
-
 static int qsmmuv500_capturebus_init(struct qsmmuv500_tbu_device *tbu)
 {
-	struct dentry *capturebus_dir, *iommu_debug_dir;
+	struct dentry *capturebus_dir;
 
-	iommu_debug_dir = get_iommu_debug_dir();
-	if (!iommu_debug_dir)
-		return 0;
-
-	if (!debugfs_capturebus_dir) {
-		debugfs_capturebus_dir = debugfs_create_dir(
-					 "capturebus", iommu_debug_dir);
-		if (IS_ERR(debugfs_capturebus_dir)) {
-			dev_err_ratelimited(tbu->dev, "Couldn't create iommu/capturebus debugfs directory\n");
-			return PTR_ERR(debugfs_capturebus_dir);
-		}
-	}
-
-	capturebus_dir = debugfs_create_dir(dev_name(tbu->dev),
-				debugfs_capturebus_dir);
+	capturebus_dir = qsmmuv500_debugfs_dir(tbu->dev, "capturebus");
 	if (IS_ERR(capturebus_dir)) {
 		dev_err_ratelimited(tbu->dev, "Couldn't create iommu/capturebus/%s debugfs directory\n",
 				dev_name(tbu->dev));
@@ -2588,6 +2570,7 @@ static int qsmmuv500_capturebus_init(struct qsmmuv500_tbu_device *tbu)
 				dev_name(tbu->dev));
 		goto err_rmdir;
 	}
+	tbu->capturebus_dir = capturebus_dir;
 	return 0;
 err_rmdir:
 	debugfs_remove_recursive(capturebus_dir);
@@ -2622,6 +2605,8 @@ static irqreturn_t arm_smmu_debug_capture_bus_match(int irq, void *dev)
 	if (!mutex_trylock(&capture_reg_lock)) {
 		dev_warn_ratelimited(smmu->dev,
 			"capture bus regs in use, not dumping it.\n");
+		arm_smmu_power_off(smmu, tbu->pwr);
+		arm_smmu_power_off(smmu, smmu->pwr);
 		return IRQ_NONE;
 	}
 
@@ -2773,11 +2758,33 @@ out:
 	BUG_ON(IS_ENABLED(CONFIG_IOMMU_TLBSYNC_DEBUG));
 }
 
+static void qsmmuv500_detach_tbus(void *cookie)
+{
+	struct qsmmuv500_archdata *data = cookie;
+	struct qsmmuv500_tbu_device *tbu, *next;
+
+	cancel_work_sync(&data->outstanding_tnx_work);
+	debugfs_remove_recursive(data->tcu_testbus_dir);
+	data->tcu_testbus_dir = NULL;
+	list_for_each_entry_safe(tbu, next, &data->tbus, list) {
+		debugfs_remove_recursive(tbu->capturebus_dir);
+		debugfs_remove_recursive(tbu->testbus_dir);
+		tbu->capturebus_dir = NULL;
+		tbu->testbus_dir = NULL;
+		while (tbu->num_irqs)
+			free_irq(tbu->irqs[--tbu->num_irqs], tbu);
+		kfree(tbu->irqs);
+		tbu->irqs = NULL;
+		list_del_init(&tbu->list);
+		tbu->smmu = NULL;
+	}
+}
+
 static void qsmmuv500_device_remove(struct arm_smmu_device *smmu)
 {
 	struct qsmmuv500_archdata *data = to_qsmmuv500_archdata(smmu);
 
-	cancel_work_sync(&data->outstanding_tnx_work);
+	qsmmuv500_detach_tbus(data);
 }
 
 /*
@@ -2975,6 +2982,21 @@ static void qsmmuv500_init_cb(struct arm_smmu_domain *smmu_domain,
 	iommu_flush_iotlb_all(&smmu_domain->domain);
 }
 
+static int qsmmuv500_tbu_ready(struct device *dev, void *parent)
+{
+	int ret = 0;
+
+	device_lock(dev);
+	if (!dev->driver)
+		ret = dev_err_probe(parent, -EPROBE_DEFER, "waiting for TBU %s\n",
+				    dev_name(dev));
+	else if (dev->driver != &qsmmuv500_tbu_driver.driver || !dev_get_drvdata(dev))
+		ret = dev_err_probe(parent, -EINVAL, "invalid binding for TBU %s\n",
+				    dev_name(dev));
+	device_unlock(dev);
+	return ret;
+}
+
 static int qsmmuv500_tbu_register(struct device *dev, void *cookie)
 {
 	struct resource *res;
@@ -2983,43 +3005,31 @@ static int qsmmuv500_tbu_register(struct device *dev, void *cookie)
 	struct platform_device *pdev = to_platform_device(dev);
 	int i, err, num_irqs = 0;
 
-	if (!dev->driver) {
-		dev_err(dev, "TBU failed probe, QSMMUV500 cannot continue!\n");
-		return -EINVAL;
-	}
-
 	tbu = dev_get_drvdata(dev);
 
-	INIT_LIST_HEAD(&tbu->list);
 	tbu->smmu = &data->smmu;
 	list_add(&tbu->list, &data->tbus);
 
 	while ((res = platform_get_resource(pdev, IORESOURCE_IRQ, num_irqs)))
 		num_irqs++;
 
-	tbu->irqs = devm_kzalloc(dev, sizeof(*tbu->irqs) * num_irqs,
-				  GFP_KERNEL);
+	tbu->irqs = kcalloc(num_irqs, sizeof(*tbu->irqs), GFP_KERNEL);
 	if (!tbu->irqs)
 		return -ENOMEM;
 
 	for (i = 0; i < num_irqs; ++i) {
 		int irq = platform_get_irq(pdev, i);
 
-		if (irq < 0) {
-			dev_err(dev, "failed to get irq index %d\n", i);
-			return -ENODEV;
-		}
-		tbu->irqs[i] = irq;
+		if (irq < 0)
+			return dev_err_probe(data->smmu.dev, irq,
+					     "failed to get %s IRQ index %d\n", dev_name(dev), i);
 
-		err = devm_request_threaded_irq(tbu->dev, tbu->irqs[i],
-					NULL, arm_smmu_debug_capture_bus_match,
-					IRQF_ONESHOT | IRQF_SHARED,
-					"capture bus", tbu);
-		if (err) {
-			dev_err(dev, "failed to request capture bus irq%d (%u)\n",
-				i, tbu->irqs[i]);
-			return err;
-		}
+		err = request_threaded_irq(irq, NULL, arm_smmu_debug_capture_bus_match,
+					   IRQF_ONESHOT | IRQF_SHARED, "capture bus", tbu);
+		if (err)
+			return dev_err_probe(data->smmu.dev, err,
+					     "failed to request %s IRQ %d\n", dev_name(dev), irq);
+		tbu->irqs[tbu->num_irqs++] = irq;
 	}
 
 	/*
@@ -3092,6 +3102,24 @@ static int qsmmuv500_cfg_probe(struct arm_smmu_device *smmu)
 	return 0;
 }
 
+/* IRQ and debug callbacks require the parent power resources to be ready. */
+static int qsmmuv500_tbu_cfg_probe(struct arm_smmu_device *smmu)
+{
+	struct qsmmuv500_archdata *data = to_qsmmuv500_archdata(smmu);
+	int ret;
+
+	ret = devm_add_action_or_reset(smmu->dev, qsmmuv500_detach_tbus, data);
+	if (ret)
+		return ret;
+
+	ret = device_for_each_child(smmu->dev, data, qsmmuv500_tbu_register);
+	if (ret)
+		return ret;
+
+	qsmmuv500_tcu_testbus_init(smmu);
+	return qsmmuv500_cfg_probe(smmu);
+}
+
 /*
  * Case 1)
  * Client wants to use the standard upstream dma ops from
@@ -3149,7 +3177,7 @@ static int qcom_def_domain_type(struct device *dev)
 }
 
 static const struct arm_smmu_impl qsmmuv500_impl = {
-	.cfg_probe = qsmmuv500_cfg_probe,
+	.cfg_probe = qsmmuv500_tbu_cfg_probe,
 	.init_context_bank = qsmmuv500_init_cb,
 	.iova_to_phys_hard = qsmmuv500_iova_to_phys_hard,
 	.tlb_sync_timeout = qsmmuv500_tlb_sync_timeout,
@@ -3161,7 +3189,7 @@ static const struct arm_smmu_impl qsmmuv500_impl = {
 static const struct arm_smmu_impl qsmmuv500_adreno_impl = {
 	.init_context = qcom_adreno_smmu_init_context,
 	.alloc_context_bank = qcom_adreno_smmu_alloc_context_bank,
-	.cfg_probe = qsmmuv500_cfg_probe,
+	.cfg_probe = qsmmuv500_tbu_cfg_probe,
 	.init_context_bank = qsmmuv500_init_cb,
 	.iova_to_phys_hard = qsmmuv500_iova_to_phys_hard,
 	.tlb_sync_timeout = qsmmuv500_tlb_sync_timeout,
@@ -3230,8 +3258,6 @@ struct arm_smmu_device *qsmmuv500_create(struct arm_smmu_device *smmu,
 	}
 #endif
 
-	qsmmuv500_tcu_testbus_init(&data->smmu);
-
 	ret = qsmmuv500_read_actlr_tbl(data);
 	if (ret)
 		return ERR_PTR(ret);
@@ -3240,10 +3266,9 @@ struct arm_smmu_device *qsmmuv500_create(struct arm_smmu_device *smmu,
 	if (ret)
 		return ERR_PTR(ret);
 
-	/* Attempt to register child devices */
-	ret = device_for_each_child(dev, data, qsmmuv500_tbu_register);
+	ret = device_for_each_child(dev, dev, qsmmuv500_tbu_ready);
 	if (ret)
-		return ERR_PTR(-EPROBE_DEFER);
+		return ERR_PTR(ret);
 
 	return &data->smmu;
 }
