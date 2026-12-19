@@ -18,6 +18,7 @@
  * DOC: osif_twt_rsp.c
  *
  */
+#include <linux/ratelimit.h>
 #include <qdf_status.h>
 #include <wlan_cfg80211.h>
 #include <osif_twt_rsp.h>
@@ -43,7 +44,11 @@ osif_twt_enable_complete_cb(struct wlan_objmgr_psoc *psoc,
 	osif_debug("osif_twt_enable_complete_cb");
 	request = osif_request_get(context);
 	if (!request) {
-		osif_err("obsolete request");
+		static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
+					      DEFAULT_RATELIMIT_BURST);
+
+		if (__ratelimit(&rs))
+			osif_err("obsolete request");
 		return QDF_STATUS_E_FAILURE;
 	}
 
@@ -80,7 +85,11 @@ osif_twt_disable_complete_cb(struct wlan_objmgr_psoc *psoc,
 	osif_debug("osif_handle_twt_disable_complete");
 	request = osif_request_get(context);
 	if (!request) {
-		osif_err("obsolete request");
+		static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
+					      DEFAULT_RATELIMIT_BURST);
+
+		if (__ratelimit(&rs))
+			osif_err("obsolete request");
 		return QDF_STATUS_E_FAILURE;
 	}
 

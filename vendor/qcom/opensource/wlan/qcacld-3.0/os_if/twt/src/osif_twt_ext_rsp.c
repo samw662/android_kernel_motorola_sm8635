@@ -18,6 +18,7 @@
  * DOC: osif_twt_ext_rsp.c
  *
  */
+#include <linux/ratelimit.h>
 #include <wlan_cfg80211.h>
 #include <osif_twt_ext_req.h>
 #include <osif_twt_rsp.h>
@@ -1331,7 +1332,11 @@ osif_twt_ack_complete_cb(struct wlan_objmgr_psoc *psoc,
 
 	request = osif_request_get(context);
 	if (!request) {
-		osif_err("obsolete request");
+		static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
+					      DEFAULT_RATELIMIT_BURST);
+
+		if (__ratelimit(&rs))
+			osif_err("obsolete request");
 		return QDF_STATUS_E_FAILURE;
 	}
 

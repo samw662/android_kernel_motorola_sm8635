@@ -24,6 +24,7 @@
  *
  */
 
+#include <linux/ratelimit.h>
 #include "wmi.h"
 #include "wmi_unified_priv.h"
 #include "wmi_unified_twt_param.h"
@@ -1830,7 +1831,11 @@ hdd_twt_ack_comp_cb(struct wmi_twt_ack_complete_event_param *params,
 
 	request = osif_request_get(context);
 	if (!request) {
-		hdd_err("obsolete request");
+		static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
+					      DEFAULT_RATELIMIT_BURST);
+
+		if (__ratelimit(&rs))
+			hdd_err("obsolete request");
 		return;
 	}
 
