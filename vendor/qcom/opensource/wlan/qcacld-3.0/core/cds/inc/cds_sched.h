@@ -202,8 +202,6 @@ struct cds_context {
 	/* radio index per driver */
 	int radio_index;
 
-	bool is_wakelock_log_enabled;
-	uint32_t wakelock_log_level;
 	uint32_t connectivity_log_level;
 	uint32_t packet_stats_log_level;
 	uint32_t driver_debug_log_level;

@@ -101,6 +101,7 @@ static struct cds_context g_cds_context;
 static struct cds_context *gp_cds_context;
 static struct __qdf_device g_qdf_ctx;
 
+enum wifi_driver_log_level cds_wakelock_log_level __read_mostly;
 static uint8_t cds_multicast_logging;
 
 #define DRIVER_VER_LEN (11)
@@ -355,6 +356,7 @@ QDF_STATUS cds_init(void)
 destroy_lock:
 	cds_sys_reboot_lock_deinit();
 deinit:
+	WRITE_ONCE(cds_wakelock_log_level, WLAN_LOG_LEVEL_OFF);
 	gp_cds_context = NULL;
 	qdf_mem_zero(&g_cds_context, sizeof(g_cds_context));
 
@@ -390,6 +392,7 @@ void cds_deinit(void)
 	cds_recovery_work_deinit();
 	cds_sys_reboot_lock_deinit();
 
+	WRITE_ONCE(cds_wakelock_log_level, WLAN_LOG_LEVEL_OFF);
 	gp_cds_context = NULL;
 	qdf_mem_zero(&g_cds_context, sizeof(g_cds_context));
 }
@@ -2134,27 +2137,6 @@ void cds_reset_recovery_reason(void)
 }
 
 /**
- * cds_set_wakelock_logging() - Logging of wakelock enabled/disabled
- * @value: Boolean value
- *
- * This function is used to set the flag which will indicate whether
- * logging of wakelock is enabled or not
- *
- * Return: None
- */
-void cds_set_wakelock_logging(bool value)
-{
-	struct cds_context *p_cds_context;
-
-	p_cds_context = cds_get_global_context();
-	if (!p_cds_context) {
-		cds_err("cds context is Invalid");
-		return;
-	}
-	p_cds_context->is_wakelock_log_enabled = value;
-}
-
-/**
  * cds_is_wakelock_enabled() - Check if logging of wakelock is enabled/disabled
  *
  * This function is used to check whether logging of wakelock is enabled or not
@@ -2163,14 +2145,7 @@ void cds_set_wakelock_logging(bool value)
  */
 bool cds_is_wakelock_enabled(void)
 {
-	struct cds_context *p_cds_context;
-
-	p_cds_context = cds_get_global_context();
-	if (!p_cds_context) {
-		cds_err("cds context is Invalid");
-		return false;
-	}
-	return p_cds_context->is_wakelock_log_enabled;
+	return READ_ONCE(cds_wakelock_log_level) != WLAN_LOG_LEVEL_OFF;
 }
 
 /**
@@ -2211,7 +2186,7 @@ void cds_set_ring_log_level(uint32_t ring_id, uint32_t log_level)
 	}
 
 	if (ring_id == RING_ID_WAKELOCK) {
-		p_cds_context->wakelock_log_level = log_val;
+		WRITE_ONCE(cds_wakelock_log_level, log_val);
 		return;
 	} else if (ring_id == RING_ID_CONNECTIVITY) {
 		p_cds_context->connectivity_log_level = log_val;
@@ -2247,7 +2222,7 @@ enum wifi_driver_log_level cds_get_ring_log_level(uint32_t ring_id)
 	}
 
 	if (ring_id == RING_ID_WAKELOCK)
-		return p_cds_context->wakelock_log_level;
+		return READ_ONCE(cds_wakelock_log_level);
 	else if (ring_id == RING_ID_CONNECTIVITY)
 		return p_cds_context->connectivity_log_level;
 	else if (ring_id == RING_ID_PER_PACKET_STATS)

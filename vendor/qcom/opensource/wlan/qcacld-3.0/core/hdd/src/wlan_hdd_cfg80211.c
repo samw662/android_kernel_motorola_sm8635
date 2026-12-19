@@ -15264,14 +15264,8 @@ static int __wlan_hdd_cfg80211_wifi_logger_start(struct wiphy *wiphy,
 
 	cds_set_ring_log_level(start_log.ring_id, start_log.verbose_level);
 
-	if (start_log.ring_id == RING_ID_WAKELOCK) {
-		/* Start/stop wakelock events */
-		if (start_log.verbose_level > WLAN_LOG_LEVEL_OFF)
-			cds_set_wakelock_logging(true);
-		else
-			cds_set_wakelock_logging(false);
+	if (start_log.ring_id == RING_ID_WAKELOCK)
 		return 0;
-	}
 
 	if (start_log.ring_id == RING_ID_PER_PACKET_STATS) {
 		if (hdd_ctx->is_pktlog_enabled &&

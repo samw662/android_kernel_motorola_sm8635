@@ -474,7 +474,6 @@ void cds_trigger_recovery_psoc(void *psoc, enum qdf_hang_reason reason,
 void __cds_trigger_recovery(enum qdf_hang_reason reason, const char *func,
 			    const uint32_t line);
 
-void cds_set_wakelock_logging(bool value);
 bool cds_is_wakelock_enabled(void);
 void cds_set_ring_log_level(uint32_t ring_id, uint32_t log_level);
 enum wifi_driver_log_level cds_get_ring_log_level(uint32_t ring_id);
