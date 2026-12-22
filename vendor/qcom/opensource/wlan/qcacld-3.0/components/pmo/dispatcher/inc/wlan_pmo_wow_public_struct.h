@@ -229,6 +229,7 @@ enum pmo_wow_state {
  * @wow_state: state of wow
  * @target_suspend: target suspend event
  * @target_resume: target resume event
+ * @runtime_suspend: mode of the submitted target suspend command
  * @wow_nack: wow negative ack flag
  * @reason_code : wow status reason code
  * @wow_initial_wake_up: target initial wake up is received
@@ -253,6 +254,7 @@ struct pmo_wow {
 	qdf_event_t target_suspend;
 	qdf_event_t target_resume;
 	bool wow_nack;
+	bool runtime_suspend;
 	uint16_t reason_code;
 	atomic_t wow_initial_wake_up;
 	qdf_wake_lock_t wow_wake_lock;

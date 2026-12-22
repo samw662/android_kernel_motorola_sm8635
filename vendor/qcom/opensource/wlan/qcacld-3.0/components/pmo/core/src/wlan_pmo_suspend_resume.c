@@ -738,6 +738,17 @@ out:
 	return status;
 }
 
+static void pmo_prepare_target_suspend(struct pmo_psoc_priv_obj *psoc_ctx,
+				       bool runtime_suspend)
+{
+	qdf_event_reset(&psoc_ctx->wow.target_suspend);
+	qdf_spin_lock_bh(&psoc_ctx->lock);
+	psoc_ctx->wow.runtime_suspend = runtime_suspend;
+	psoc_ctx->wow.wow_nack = false;
+	psoc_ctx->wow.reason_code = 0;
+	qdf_spin_unlock_bh(&psoc_ctx->lock);
+}
+
 /**
  * pmo_core_enable_wow_in_fw() - enable wow in fw
  * @psoc: objmgr psoc handle
@@ -761,8 +772,7 @@ pmo_core_enable_wow_in_fw(struct wlan_objmgr_psoc *psoc,
 	uint16_t reason_code;
 
 	hif_ctx = pmo_core_psoc_get_hif_handle(psoc);
-	qdf_event_reset(&psoc_ctx->wow.target_suspend);
-	pmo_core_set_wow_nack(psoc_ctx, false, 0);
+	pmo_prepare_target_suspend(psoc_ctx, type == QDF_RUNTIME_SUSPEND);
 	host_credits = pmo_tgt_psoc_get_host_credits(psoc);
 	wmi_pending_cmds = pmo_tgt_psoc_get_pending_cmnds(psoc);
 	pmo_debug("Credits:%d; Pending_Cmds: %d",
@@ -881,8 +891,7 @@ pmo_core_enable_wow_in_fw(struct wlan_objmgr_psoc *psoc,
 		goto out;
 	}
 
-	if (pmo_core_get_wow_nack(psoc_ctx)) {
-		reason_code = pmo_core_get_wow_reason_code(psoc_ctx);
+	if (pmo_core_get_wow_nack(psoc_ctx, &reason_code)) {
 		pmo_err("FW not ready to WOW reason code: %d", reason_code);
 		pmo_tgt_update_target_suspend_flag(psoc, false);
 		status = QDF_STATUS_E_AGAIN;
@@ -927,7 +936,8 @@ QDF_STATUS pmo_core_psoc_suspend_target(struct wlan_objmgr_psoc *psoc,
 	psoc_ctx = pmo_psoc_get_priv(psoc);
 
 	cdp_process_target_suspend_req(dp_soc, OL_TXRX_PDEV_ID);
-	qdf_event_reset(&psoc_ctx->wow.target_suspend);
+	pmo_prepare_target_suspend(psoc_ctx,
+				   pmo_tgt_psoc_get_runtime_pm_in_progress(psoc));
 	param.disable_target_intr = disable_target_intr;
 	status = pmo_tgt_psoc_send_supend_req(psoc, &param);
 	if (status != QDF_STATUS_SUCCESS)
@@ -1560,7 +1570,7 @@ void pmo_core_psoc_target_suspend_acknowledge(void *context, bool wow_nack,
 {
 	struct pmo_psoc_priv_obj *psoc_ctx;
 	struct wlan_objmgr_psoc *psoc = (struct wlan_objmgr_psoc *)context;
-	void *dp_soc = pmo_core_psoc_get_dp_handle(psoc);
+	bool runtime_pm;
 	QDF_STATUS status;
 
 	if (!psoc) {
@@ -1576,17 +1586,21 @@ void pmo_core_psoc_target_suspend_acknowledge(void *context, bool wow_nack,
 
 	psoc_ctx = pmo_psoc_get_priv(psoc);
 
-	pmo_core_set_wow_nack(psoc_ctx, wow_nack, reason_code);
-	qdf_event_set(&psoc_ctx->wow.target_suspend);
-	if (!pmo_tgt_psoc_get_runtime_pm_in_progress(psoc)) {
-		if (wow_nack)
-			qdf_wake_lock_timeout_acquire(
-				&psoc_ctx->wow.wow_wake_lock,
-				PMO_WAKE_LOCK_TIMEOUT);
-		else
-			cdp_process_wow_ack_rsp(dp_soc, OL_TXRX_PDEV_ID);
-	}
+	qdf_spin_lock_bh(&psoc_ctx->lock);
+	psoc_ctx->wow.wow_nack = wow_nack;
+	psoc_ctx->wow.reason_code = reason_code;
+	runtime_pm = psoc_ctx->wow.runtime_suspend;
+	qdf_spin_unlock_bh(&psoc_ctx->lock);
 
+	if (!runtime_pm && wow_nack)
+		qdf_wake_lock_timeout_acquire(&psoc_ctx->wow.wow_wake_lock,
+					      PMO_WAKE_LOCK_TIMEOUT);
+	else if (!runtime_pm)
+		cdp_process_wow_ack_rsp(pmo_core_psoc_get_dp_handle(psoc),
+					OL_TXRX_PDEV_ID);
+
+	/* Complete system wake or datapath handling before waking the waiter. */
+	qdf_event_set(&psoc_ctx->wow.target_suspend);
 	pmo_psoc_put_ref(psoc);
 out:
 	pmo_exit();
