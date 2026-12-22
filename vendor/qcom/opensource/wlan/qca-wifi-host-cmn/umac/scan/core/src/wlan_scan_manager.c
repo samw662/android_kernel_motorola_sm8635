@@ -372,6 +372,7 @@ bool scm_is_scan_allowed(struct wlan_objmgr_vdev *vdev)
 {
 	struct wlan_scan_obj *scan_psoc_obj;
 	struct scan_vdev_obj *scan_vdev_obj;
+	uint32_t mask;
 
 	if (!vdev) {
 		scm_err("vdev is NULL");
@@ -384,9 +385,11 @@ bool scm_is_scan_allowed(struct wlan_objmgr_vdev *vdev)
 		return false;
 	}
 
-	if (scan_psoc_obj->scan_disabled) {
-		scm_err_rl("scan disabled %x, for psoc",
-			   scan_psoc_obj->scan_disabled);
+	qdf_spin_lock_bh(&scan_psoc_obj->lock);
+	mask = scan_psoc_obj->scan_disabled;
+	qdf_spin_unlock_bh(&scan_psoc_obj->lock);
+	if (mask) {
+		scm_err_rl("scan disabled %x, for psoc", mask);
 		return false;
 	}
 

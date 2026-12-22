@@ -1268,9 +1268,12 @@ static QDF_STATUS
 ucfg_scan_suspend_handler(struct wlan_objmgr_psoc *psoc, void *arg)
 {
 	struct wlan_objmgr_pdev *pdev = NULL;
-	QDF_STATUS status = QDF_STATUS_SUCCESS;
+	QDF_STATUS status;
 	int i;
-	wlan_scan_psoc_set_disable(psoc, REASON_SUSPEND);
+
+	status = wlan_scan_psoc_set_disable(psoc, REASON_SUSPEND);
+	if (QDF_IS_STATUS_ERROR(status))
+		return status;
 
 	/* Check all pdev */
 	for (i = 0; i < WLAN_UMAC_MAX_PDEVS; i++) {
@@ -1279,12 +1282,21 @@ ucfg_scan_suspend_handler(struct wlan_objmgr_psoc *psoc, void *arg)
 			continue;
 		if (wlan_get_pdev_status(pdev) != SCAN_NOT_IN_PROGRESS)
 			status = scan_cancel_pdev_scan(pdev);
-		scm_disable_obss_pdev_scan(psoc, pdev);
 		wlan_objmgr_pdev_release_ref(pdev, WLAN_SCAN_ID);
 		if (QDF_IS_STATUS_ERROR(status)) {
 			scm_err("failed to cancel scan for pdev_id %d", i);
+			wlan_scan_psoc_set_enable(psoc, REASON_SUSPEND);
 			return status;
 		}
+	}
+
+	/* Leave OBSS running if any pdev fails to cancel its scans. */
+	for (i = 0; i < WLAN_UMAC_MAX_PDEVS; i++) {
+		pdev = wlan_objmgr_get_pdev_by_id(psoc, i, WLAN_SCAN_ID);
+		if (!pdev)
+			continue;
+		scm_disable_obss_pdev_scan(psoc, pdev);
+		wlan_objmgr_pdev_release_ref(pdev, WLAN_SCAN_ID);
 	}
 
 	return QDF_STATUS_SUCCESS;

@@ -901,6 +901,7 @@ wlan_scan_psoc_set_disable(struct wlan_objmgr_psoc *psoc,
 			   enum scan_disable_reason reason)
 {
 	struct wlan_scan_obj *scan_obj;
+	uint32_t mask;
 
 	scan_obj = wlan_psoc_get_scan_obj(psoc);
 	if (!scan_obj) {
@@ -908,9 +909,11 @@ wlan_scan_psoc_set_disable(struct wlan_objmgr_psoc *psoc,
 		return QDF_STATUS_E_NULL_VALUE;
 	}
 
+	qdf_spin_lock_bh(&scan_obj->lock);
 	scan_obj->scan_disabled |= reason;
-
-	scm_debug("Psoc scan_disabled %x", scan_obj->scan_disabled);
+	mask = scan_obj->scan_disabled;
+	qdf_spin_unlock_bh(&scan_obj->lock);
+	scm_debug("Psoc scan_disabled %x", mask);
 
 	return QDF_STATUS_SUCCESS;
 }
@@ -920,6 +923,7 @@ wlan_scan_psoc_set_enable(struct wlan_objmgr_psoc *psoc,
 			  enum scan_disable_reason reason)
 {
 	struct wlan_scan_obj *scan_obj;
+	uint32_t mask;
 
 	scan_obj = wlan_psoc_get_scan_obj(psoc);
 	if (!scan_obj) {
@@ -927,8 +931,11 @@ wlan_scan_psoc_set_enable(struct wlan_objmgr_psoc *psoc,
 		return QDF_STATUS_E_NULL_VALUE;
 	}
 
+	qdf_spin_lock_bh(&scan_obj->lock);
 	scan_obj->scan_disabled &= ~reason;
-	scm_debug("Psoc scan_disabled %x", scan_obj->scan_disabled);
+	mask = scan_obj->scan_disabled;
+	qdf_spin_unlock_bh(&scan_obj->lock);
+	scm_debug("Psoc scan_disabled %x", mask);
 
 	return QDF_STATUS_SUCCESS;
 }
