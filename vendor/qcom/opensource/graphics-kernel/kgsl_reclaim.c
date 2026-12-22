@@ -40,6 +40,8 @@ static DECLARE_BITMAP(manual_pending, RECLAIM_ALL_BUDGETS);
 static unsigned int next_budget;
 static u32 shrink_pages;
 static bool reclaim_running;
+/* Protected by request_lock; foreground restores remain available across PM. */
+static bool foreground_enabled;
 /* Serializes queue activation and draining; producers never take this mutex. */
 static DEFINE_MUTEX(reclaim_lifecycle_lock);
 static bool reclaim_initialized;
@@ -160,9 +162,21 @@ static ssize_t kgsl_proc_state_store(struct kobject *kobj,
 		container_of(kobj, struct kgsl_process_private, kobj);
 
 	if (sysfs_streq(buf, "foreground")) {
+		/*
+		 * Serialize fg_work submitters. A pending callback already owns
+		 * a reference and will check the latest foreground hint. Once
+		 * it starts running, a new submission needs its own reference.
+		 */
+		spin_lock(&request_lock);
+		if (!foreground_enabled) {
+			spin_unlock(&request_lock);
+			return -ENODEV;
+		}
 		if (!test_and_set_bit(KGSL_PROC_STATE, &process->state) &&
-			kgsl_process_private_get(process))
+		    !work_pending(&process->fg_work) &&
+		    kgsl_process_private_get(process))
 			kgsl_schedule_work(&process->fg_work);
+		spin_unlock(&request_lock);
 	} else if (sysfs_streq(buf, "background")) {
 		clear_bit(KGSL_PROC_STATE, &process->state);
 	} else
@@ -538,6 +552,9 @@ int kgsl_reclaim_init(void)
 	}
 
 	mutex_lock(&reclaim_lifecycle_lock);
+	spin_lock(&request_lock);
+	foreground_enabled = true;
+	spin_unlock(&request_lock);
 	reclaim_initialized = true;
 	if (!reclaim_suspended)
 		kgsl_reclaim_enable();
@@ -571,10 +588,14 @@ void kgsl_reclaim_close(void)
 	if (!reclaim_initialized)
 		goto unlock;
 
+	spin_lock(&request_lock);
+	foreground_enabled = false;
+	spin_unlock(&request_lock);
+
 	device_remove_file(&kgsl_driver.virtdev, &dev_attr_reclaim_all);
 	unregister_shrinker(&kgsl_reclaim_shrinker);
-	/* Finish accepted work while the device is still usable. */
-	flush_work(&reclaim_work);
+	/* Finish background reclaim and every admitted per-process restore. */
+	flush_workqueue(kgsl_driver.workqueue);
 	WRITE_ONCE(reclaim_running, false);
 	/* Deferred requests cannot carry over to a different device binding. */
 	bitmap_zero(manual_pending, RECLAIM_ALL_BUDGETS);
