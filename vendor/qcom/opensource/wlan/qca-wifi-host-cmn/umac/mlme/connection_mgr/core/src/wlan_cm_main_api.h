@@ -40,12 +40,13 @@
 
 #define CM_ID_MASK                  0x0000FFFF
 
-#define CM_ID_GET_PREFIX(cm_id)     cm_id & 0x0F000000
+#define CM_ID_GET_PREFIX(cm_id)     ((cm_id) & 0x0F000000)
 #define CM_VDEV_ID_SHIFT            16
 #define CM_VDEV_ID_MASK             0x00FF0000
-#define CM_ID_GET_VDEV_ID(cm_id) (cm_id & CM_VDEV_ID_MASK) >> CM_VDEV_ID_SHIFT
-#define CM_ID_SET_VDEV_ID(cm_id, vdev_id) ((vdev_id << CM_VDEV_ID_SHIFT) & \
-					   CM_VDEV_ID_MASK) | cm_id
+#define CM_ID_GET_VDEV_ID(cm_id) \
+	(((cm_id) & CM_VDEV_ID_MASK) >> CM_VDEV_ID_SHIFT)
+#define CM_ID_SET_VDEV_ID(cm_id, vdev_id) \
+	((((vdev_id) << CM_VDEV_ID_SHIFT) & CM_VDEV_ID_MASK) | (cm_id))
 
 #define CM_PREFIX_FMT "vdev %d cm_id 0x%x: "
 #define CM_PREFIX_REF(vdev_id, cm_id) (vdev_id), (cm_id)
