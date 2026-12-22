@@ -6026,6 +6026,26 @@ rel_vdev_ref:
 	return is_bssid_in_reject_list;
 }
 
+static enum cm_roam_failure_policy
+cm_roam_invoke_failure_policy(enum wlan_cm_source source,
+			      const struct qdf_mac_addr *bssid)
+{
+	if (source == CM_ROAMING_FW)
+		return CM_ROAM_KEEP_LINK;
+	if (source == CM_ROAMING_LINK_REMOVAL)
+		return CM_ROAM_DISCONNECT_ON_FAILURE;
+	/* Broadcast reassoc asks FW to roam only to a better candidate. */
+	if (qdf_is_macaddr_broadcast(bssid))
+		return CM_ROAM_KEEP_LINK;
+	if (source == CM_ROAMING_HOST ||
+	    (source == CM_ROAMING_USER && qdf_is_macaddr_zero(bssid)))
+		return CM_ROAM_DISCONNECT_ON_FAILURE;
+	if (source == CM_ROAMING_NUD_FAILURE || qdf_is_macaddr_zero(bssid))
+		return CM_ROAM_CHECK_NUD_POLICY;
+
+	return CM_ROAM_KEEP_LINK;
+}
+
 QDF_STATUS cm_start_roam_invoke(struct wlan_objmgr_psoc *psoc,
 				struct wlan_objmgr_vdev *vdev,
 				struct qdf_mac_addr *bssid,
@@ -6038,7 +6058,6 @@ QDF_STATUS cm_start_roam_invoke(struct wlan_objmgr_psoc *psoc,
 	struct qdf_mac_addr connected_bssid;
 	uint8_t vdev_id = vdev->vdev_objmgr.vdev_id;
 	bool roam_offload_enabled = cm_roam_offload_enabled(psoc);
-	struct rso_config *rso_cfg;
 
 	roam_control_bitmap = mlme_get_operations_bitmap(psoc, vdev_id);
 	if (roam_offload_enabled && (roam_control_bitmap ||
@@ -6048,19 +6067,20 @@ QDF_STATUS cm_start_roam_invoke(struct wlan_objmgr_psoc *psoc,
 		return QDF_STATUS_E_FAILURE;
 	}
 
+	if (wlan_vdev_mlme_get_is_mlo_link(psoc, vdev_id)) {
+		mlme_err("MLO ROAM: Invalid Roam req on link vdev %d", vdev_id);
+		return QDF_STATUS_E_FAILURE;
+	}
+
+	if (!wlan_cm_get_rso_config(vdev))
+		return QDF_STATUS_E_NULL_VALUE;
+
 	cm_req = qdf_mem_malloc(sizeof(*cm_req));
 	if (!cm_req)
 		return QDF_STATUS_E_NOMEM;
 
-	if (wlan_vdev_mlme_get_is_mlo_link(psoc, vdev_id)) {
-		mlme_err("MLO ROAM: Invalid Roam req on link vdev %d", vdev_id);
-		qdf_mem_free(cm_req);
-		return QDF_STATUS_E_FAILURE;
-	}
-
-	rso_cfg = wlan_cm_get_rso_config(vdev);
-	if (!rso_cfg)
-		return QDF_STATUS_E_NULL_VALUE;
+	cm_req->roam_req.failure_policy =
+		cm_roam_invoke_failure_policy(source, bssid);
 
 	/* Ignore BSSID and channel validation for FW host roam */
 	if (source == CM_ROAMING_FW)
@@ -6085,15 +6105,12 @@ QDF_STATUS cm_start_roam_invoke(struct wlan_objmgr_psoc *psoc,
 		}
 
 		cm_req->roam_req.req.forced_roaming = true;
-		if (source == CM_ROAMING_HOST || source == CM_ROAMING_USER)
-			rso_cfg->is_forced_roaming = true;
 		source = CM_ROAMING_NUD_FAILURE;
 		goto send_evt;
 	}
 
 	if (qdf_is_macaddr_broadcast(bssid)) {
 		qdf_copy_macaddr(&cm_req->roam_req.req.bssid, bssid);
-		qdf_copy_macaddr(&rso_cfg->roam_invoke_bssid, bssid);
 		mlme_debug("Roam only if better candidate found else stick to current AP");
 		goto send_evt;
 	}
@@ -6116,17 +6133,6 @@ QDF_STATUS cm_start_roam_invoke(struct wlan_objmgr_psoc *psoc,
 
 send_evt:
 	cm_req->roam_req.req.source = source;
-
-	/* Storing source information in rso cfg as if FW aborts
-	 * roam host will delete roam req from queue.
-	 * In roam invoke failure, host will read rso cfg params
-	 * information and disconnect if needed.
-	 */
-	if (source == CM_ROAMING_HOST ||
-	    source == CM_ROAMING_NUD_FAILURE ||
-	    source == CM_ROAMING_LINK_REMOVAL ||
-	    source == CM_ROAMING_USER)
-		rso_cfg->roam_invoke_source = source;
 
 	cm_req->roam_req.req.vdev_id = vdev_id;
 	/*
@@ -6903,6 +6909,7 @@ cm_send_roam_invoke_req(struct cnx_mgr *cm_ctx, struct cm_req *req)
 	QDF_STATUS status;
 	struct qdf_mac_addr connected_bssid;
 	struct cm_roam_req *roam_req;
+	enum cm_roam_failure_policy policy;
 	struct wlan_objmgr_pdev *pdev;
 	struct wlan_objmgr_psoc *psoc;
 	struct roam_invoke_req *roam_invoke_req = NULL;
@@ -6914,6 +6921,7 @@ cm_send_roam_invoke_req(struct cnx_mgr *cm_ctx, struct cm_req *req)
 		return QDF_STATUS_E_FAILURE;
 
 	roam_req = &req->roam_req;
+	policy = roam_req->failure_policy;
 	cm_id = req->cm_id;
 	vdev_id = roam_req->req.vdev_id;
 
@@ -7002,6 +7010,9 @@ cm_send_roam_invoke_req(struct cnx_mgr *cm_ctx, struct cm_req *req)
 	}
 send_cmd:
 	status = wlan_cm_tgt_send_roam_invoke_req(psoc, roam_invoke_req);
+	/* FW may report failure after an abort has removed the request. */
+	if (QDF_IS_STATUS_SUCCESS(status))
+		cm_ctx->invoke_failure_policy = policy;
 
 roam_err:
 	if (QDF_IS_STATUS_ERROR(status)) {

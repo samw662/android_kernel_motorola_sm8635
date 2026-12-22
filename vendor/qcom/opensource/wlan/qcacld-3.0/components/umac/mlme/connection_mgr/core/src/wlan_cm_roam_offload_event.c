@@ -41,6 +41,22 @@
 
 #define FW_ROAM_SYNC_TIMEOUT 7000
 
+static void cm_abort_fw_roam(struct cnx_mgr *cm_ctx, wlan_cm_id cm_id,
+			     bool sm_locked)
+{
+	QDF_STATUS status;
+
+	mlme_cm_osif_roam_abort_ind(cm_ctx->vdev);
+	if (sm_locked)
+		status = cm_sm_deliver_event_sync(cm_ctx, WLAN_CM_SM_EV_ROAM_ABORT,
+						  sizeof(cm_id), &cm_id);
+	else
+		status = cm_sm_deliver_event(cm_ctx->vdev, WLAN_CM_SM_EV_ROAM_ABORT,
+					     sizeof(cm_id), &cm_id);
+	if (QDF_IS_STATUS_ERROR(status))
+		cm_remove_cmd(cm_ctx, &cm_id);
+}
+
 static QDF_STATUS
 cm_fw_roam_ser_cb(struct wlan_serialization_command *cmd,
 		  enum wlan_serialization_cb_reason reason)
@@ -72,7 +88,7 @@ cm_fw_roam_ser_cb(struct wlan_serialization_command *cmd,
 		mlme_err(CM_PREFIX_FMT "Active command timeout",
 			 CM_PREFIX_REF(wlan_vdev_get_id(vdev), cmd->cmd_id));
 
-		cm_abort_fw_roam(cm_ctx, cmd->cmd_id);
+		cm_abort_fw_roam(cm_ctx, cmd->cmd_id, false);
 		break;
 	case WLAN_SER_CB_RELEASE_MEM_CMD:
 		cm_reset_active_cm_id(vdev, cmd->cmd_id);
@@ -83,30 +99,6 @@ cm_fw_roam_ser_cb(struct wlan_serialization_command *cmd,
 		status = QDF_STATUS_E_INVAL;
 		break;
 	}
-
-	return status;
-}
-
-QDF_STATUS cm_abort_fw_roam(struct cnx_mgr *cm_ctx,
-			    wlan_cm_id cm_id)
-{
-	QDF_STATUS status;
-	enum wlan_cm_source source = CM_SOURCE_INVALID;
-	struct cm_roam_req *roam_req;
-	struct qdf_mac_addr bssid = QDF_MAC_ADDR_ZERO_INIT;
-
-	roam_req = cm_get_first_roam_command(cm_ctx->vdev);
-	if (roam_req) {
-		source = roam_req->req.source;
-		bssid = roam_req->req.bssid;
-	}
-
-	mlme_cm_osif_roam_abort_ind(cm_ctx->vdev);
-	status = cm_sm_deliver_event(cm_ctx->vdev,
-				     WLAN_CM_SM_EV_ROAM_ABORT,
-				     sizeof(wlan_cm_id), &cm_id);
-	if (QDF_IS_STATUS_ERROR(status))
-		cm_remove_cmd(cm_ctx, &cm_id);
 
 	return status;
 }
@@ -176,21 +168,23 @@ QDF_STATUS cm_add_fw_roam_cmd_to_list_n_ser(struct cnx_mgr *cm_ctx,
 {
 	struct wlan_objmgr_pdev *pdev;
 	QDF_STATUS status;
+	wlan_cm_id cm_id = CM_ID_INVALID;
 
 	pdev = wlan_vdev_get_pdev(cm_ctx->vdev);
 
 	if (!pdev) {
 		mlme_err("Failed to find pdev for vdev id %d",
 			 wlan_vdev_get_id(cm_ctx->vdev));
-		return QDF_STATUS_E_FAILURE;
+		cm_sm_deliver_event_sync(cm_ctx, WLAN_CM_SM_EV_ROAM_ABORT,
+					 sizeof(cm_id), &cm_id);
+		status = QDF_STATUS_E_FAILURE;
+		goto free_req;
 	}
 
 	status = cm_add_roam_req_to_list(cm_ctx, cm_req);
 	if (QDF_IS_STATUS_ERROR(status)) {
-		cm_abort_fw_roam(cm_ctx, CM_ID_INVALID);
-		cm_free_roam_req_mem(&cm_req->roam_req);
-		qdf_mem_free(cm_req);
-		return status;
+		cm_abort_fw_roam(cm_ctx, CM_ID_INVALID, true);
+		goto free_req;
 	}
 
 	/**
@@ -202,10 +196,15 @@ QDF_STATUS cm_add_fw_roam_cmd_to_list_n_ser(struct cnx_mgr *cm_ctx,
 
 	status = cm_add_fw_roam_dummy_ser_cb(pdev, cm_ctx, cm_req);
 	if (QDF_IS_STATUS_ERROR(status)) {
-		cm_abort_fw_roam(cm_ctx, cm_req->roam_req.cm_id);
+		cm_abort_fw_roam(cm_ctx, cm_req->roam_req.cm_id, true);
 		return status;
 	}
 
+	return status;
+
+free_req:
+	cm_free_roam_req_mem(&cm_req->roam_req);
+	qdf_mem_free(cm_req);
 	return status;
 }
 
@@ -239,38 +238,33 @@ QDF_STATUS cm_fw_roam_start(struct cnx_mgr *cm_ctx)
 	struct wlan_objmgr_psoc *psoc;
 	QDF_STATUS status;
 	wlan_scan_id scan_id;
+	uint8_t vdev_id = wlan_vdev_get_id(cm_ctx->vdev);
 	bool abort_host_scan_cap = false;
 	wlan_cm_id cm_id;
-	struct cm_roam_req *roam_req = NULL;
 
-	roam_req = cm_get_first_roam_command(cm_ctx->vdev);
-	if (!roam_req) {
+	cm_id = cm_get_first_roam_command_id(cm_ctx);
+	if (cm_id == CM_ID_INVALID) {
 		mlme_err("Failed to find roam req from list");
-		cm_id = CM_ID_INVALID;
 		status = QDF_STATUS_E_FAILURE;
 		goto error;
 	}
 
-	cm_id = roam_req->cm_id;
 	pdev = wlan_vdev_get_pdev(cm_ctx->vdev);
 	if (!pdev) {
 		mlme_err(CM_PREFIX_FMT "Failed to find pdev",
-			 CM_PREFIX_REF(roam_req->req.vdev_id,
-				       roam_req->cm_id));
+			 CM_PREFIX_REF(vdev_id, cm_id));
 		status = QDF_STATUS_E_FAILURE;
 		goto error;
 	}
 	psoc = wlan_pdev_get_psoc(pdev);
 	if (!psoc) {
 		mlme_err(CM_PREFIX_FMT "Failed to find psoc",
-			 CM_PREFIX_REF(roam_req->req.vdev_id,
-				       roam_req->cm_id));
+			 CM_PREFIX_REF(vdev_id, cm_id));
 		status = QDF_STATUS_E_FAILURE;
 		goto error;
 	}
 
-	status = wlan_cm_roam_state_change(pdev,
-					   roam_req->req.vdev_id,
+	status = wlan_cm_roam_state_change(pdev, vdev_id,
 					   WLAN_ROAMING_IN_PROG,
 					   REASON_ROAM_CANDIDATE_FOUND);
 
@@ -300,12 +294,10 @@ QDF_STATUS cm_fw_roam_start(struct cnx_mgr *cm_ctx)
 	else
 		scan_id = INVAL_SCAN_ID;
 
-	wlan_abort_scan(pdev, INVAL_PDEV_ID,
-			roam_req->req.vdev_id,
-			scan_id, false);
+	wlan_abort_scan(pdev, INVAL_PDEV_ID, vdev_id, scan_id, false);
 error:
 	if (QDF_IS_STATUS_ERROR(status))
-		cm_abort_fw_roam(cm_ctx, cm_id);
+		cm_abort_fw_roam(cm_ctx, cm_id, true);
 
 	return status;
 }
@@ -316,7 +308,6 @@ QDF_STATUS cm_fw_roam_abort_req(struct wlan_objmgr_psoc *psoc, uint8_t vdev_id)
 	struct wlan_objmgr_vdev *vdev;
 	struct cnx_mgr *cm_ctx;
 	QDF_STATUS status = QDF_STATUS_E_FAILURE;
-	struct cm_roam_req *roam_req = NULL;
 	wlan_cm_id cm_id = CM_ID_INVALID;
 
 	vdev = wlan_objmgr_get_vdev_by_id_from_psoc(psoc, vdev_id,
@@ -337,9 +328,7 @@ QDF_STATUS cm_fw_roam_abort_req(struct wlan_objmgr_psoc *psoc, uint8_t vdev_id)
 	if (!cm_ctx)
 		goto rel_ref;
 
-	roam_req = cm_get_first_roam_command(vdev);
-	if (roam_req)
-		cm_id = roam_req->cm_id;
+	cm_id = cm_get_first_roam_command_id(cm_ctx);
 
 	/* continue even if no roam command is found */
 
@@ -360,7 +349,7 @@ QDF_STATUS cm_fw_roam_abort_req(struct wlan_objmgr_psoc *psoc, uint8_t vdev_id)
 						   WLAN_ROAM_DEINIT,
 						   REASON_ROAM_ABORT);
 
-	cm_abort_fw_roam(cm_ctx, cm_id);
+	cm_abort_fw_roam(cm_ctx, cm_id, false);
 rel_ref:
 	wlan_objmgr_vdev_release_ref(vdev, WLAN_MLME_SB_ID);
 

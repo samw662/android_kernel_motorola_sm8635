@@ -451,16 +451,12 @@ cm_send_roam_invoke_req(struct cnx_mgr *cm_ctx, struct cm_req *req);
 bool cm_roam_offload_enabled(struct wlan_objmgr_psoc *psoc);
 
 /**
- * cm_get_first_roam_command() - Get first roam request from list
- * @vdev: vdev pointer
+ * cm_get_first_roam_command_id() - Copy the first roam command ID
+ * @cm_ctx: connection manager context
  *
- * Context: Can be called from any context and to be used only after posting a
- * msg to SM (ie holding the SM lock) to avoid use after free. also returned req
- * should only be used till SM lock is hold.
- *
- * Return: cm roam req from the req list
+ * Return: CM ID or CM_ID_INVALID if no roam command is queued.
  */
-struct cm_roam_req *cm_get_first_roam_command(struct wlan_objmgr_vdev *vdev);
+wlan_cm_id cm_get_first_roam_command_id(struct cnx_mgr *cm_ctx);
 
 /**
  * cm_prepare_roam_cmd() - Prepare roam req

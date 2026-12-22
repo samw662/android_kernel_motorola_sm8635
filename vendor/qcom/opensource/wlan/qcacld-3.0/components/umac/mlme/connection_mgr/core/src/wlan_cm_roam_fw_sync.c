@@ -145,22 +145,18 @@ cm_fw_send_vdev_roam_event(struct cnx_mgr *cm_ctx, uint16_t data_len,
 	QDF_STATUS status;
 	wlan_cm_id cm_id;
 	struct wlan_objmgr_psoc *psoc;
-	struct cm_roam_req *roam_req = NULL;
 
-	roam_req = cm_get_first_roam_command(cm_ctx->vdev);
-	if (!roam_req) {
+	cm_id = cm_get_first_roam_command_id(cm_ctx);
+	if (cm_id == CM_ID_INVALID) {
 		mlme_err("Failed to find roam req from list");
-		cm_id = CM_ID_INVALID;
 		status = QDF_STATUS_E_FAILURE;
 		goto error;
 	}
 
-	cm_id = roam_req->cm_id;
 	psoc = wlan_vdev_get_psoc(cm_ctx->vdev);
 	if (!psoc) {
 		mlme_err(CM_PREFIX_FMT "Failed to find psoc",
-			 CM_PREFIX_REF(roam_req->req.vdev_id,
-				       roam_req->cm_id));
+			 CM_PREFIX_REF(wlan_vdev_get_id(cm_ctx->vdev), cm_id));
 		status = QDF_STATUS_E_FAILURE;
 		goto error;
 	}
@@ -1077,7 +1073,6 @@ cm_fw_roam_sync_propagation(struct wlan_objmgr_psoc *psoc, uint8_t vdev_id,
 	QDF_STATUS status;
 	struct wlan_objmgr_vdev *vdev;
 	struct cnx_mgr *cm_ctx;
-	struct cm_roam_req *roam_req = NULL;
 	struct cm_vdev_join_rsp *rsp = NULL;
 	wlan_cm_id cm_id;
 	struct wlan_objmgr_pdev *pdev;
@@ -1104,10 +1099,9 @@ cm_fw_roam_sync_propagation(struct wlan_objmgr_psoc *psoc, uint8_t vdev_id,
 		goto rel_ref;
 	}
 
-	roam_req = cm_get_first_roam_command(vdev);
-	if (!roam_req) {
+	cm_id = cm_get_first_roam_command_id(cm_ctx);
+	if (cm_id == CM_ID_INVALID) {
 		mlme_err("Failed to find roam req from list");
-		cm_id = CM_ID_INVALID;
 		status = QDF_STATUS_E_FAILURE;
 		goto error;
 	}
@@ -1117,7 +1111,6 @@ cm_fw_roam_sync_propagation(struct wlan_objmgr_psoc *psoc, uint8_t vdev_id,
 	cm_roam_update_mlo_mgr_info(vdev, roam_synch_data);
 	cm_roam_ml_clear_prev_ap_keys(vdev);
 
-	cm_id = roam_req->cm_id;
 	rsp = qdf_mem_malloc(sizeof(struct cm_vdev_join_rsp));
 	if (!rsp) {
 		status = QDF_STATUS_E_NOMEM;
@@ -1400,77 +1393,15 @@ end:
 	return status;
 }
 
-static QDF_STATUS
-cm_disconnect_roam_invoke_fail(struct wlan_objmgr_vdev *vdev,
-			       wlan_cm_id cm_id)
-{
-	QDF_STATUS status = QDF_STATUS_SUCCESS;
-	struct wlan_mlme_psoc_ext_obj *mlme_obj;
-	bool nud_disconnect;
-	struct wlan_objmgr_psoc *psoc;
-	uint8_t vdev_id = wlan_vdev_get_id(vdev);
-	struct rso_config *rso_cfg;
-
-	psoc = wlan_vdev_get_psoc(vdev);
-	if (!psoc) {
-		mlme_err(CM_PREFIX_FMT "psoc not found",
-			 CM_PREFIX_REF(vdev_id, cm_id));
-		return QDF_STATUS_E_INVAL;
-	}
-
-	mlme_obj = mlme_get_psoc_ext_obj(psoc);
-	if (!mlme_obj)
-		return QDF_STATUS_E_NULL_VALUE;
-
-	rso_cfg = wlan_cm_get_rso_config(vdev);
-	if (!rso_cfg) {
-		mlme_err(CM_PREFIX_FMT "rso cfg not found",
-			 CM_PREFIX_REF(vdev_id, cm_id));
-		return QDF_STATUS_E_NULL_VALUE;
-	}
-
-	nud_disconnect = mlme_obj->cfg.lfr.disconnect_on_nud_roam_invoke_fail;
-	mlme_debug(CM_PREFIX_FMT "disconnect on NUD %d, source %d forced roaming %d",
-		   CM_PREFIX_REF(vdev_id, cm_id),
-		   nud_disconnect, rso_cfg->roam_invoke_source,
-		   rso_cfg->is_forced_roaming);
-
-	/*
-	 * If reassoc MAC from user space is broadcast MAC as:
-	 * "wpa_cli DRIVER FASTREASSOC ff:ff:ff:ff:ff:ff 0",
-	 * user space invoked roaming candidate selection will base on firmware
-	 * score algorithm, current connection will be kept if current AP has
-	 * highest score. It is requirement from customer which can avoid
-	 * ping-pong roaming.
-	 */
-	if (qdf_is_macaddr_broadcast(&rso_cfg->roam_invoke_bssid)) {
-		qdf_zero_macaddr(&rso_cfg->roam_invoke_bssid);
-		return status;
-	}
-
-	if (rso_cfg->roam_invoke_source == CM_ROAMING_HOST ||
-	    (rso_cfg->roam_invoke_source == CM_ROAMING_NUD_FAILURE &&
-	    (nud_disconnect || rso_cfg->is_forced_roaming)) ||
-	     rso_cfg->roam_invoke_source == CM_ROAMING_LINK_REMOVAL) {
-		rso_cfg->roam_invoke_source = CM_SOURCE_INVALID;
-		if (rso_cfg->is_forced_roaming)
-			rso_cfg->is_forced_roaming = false;
-		status = mlo_disconnect(vdev, CM_ROAM_DISCONNECT,
-					REASON_USER_TRIGGERED_ROAM_FAILURE,
-					NULL);
-	}
-
-	return status;
-}
-
 QDF_STATUS cm_fw_roam_invoke_fail(struct wlan_objmgr_psoc *psoc,
 				  uint8_t vdev_id)
 {
 	QDF_STATUS status;
 	struct wlan_objmgr_vdev *vdev;
-	wlan_cm_id cm_id = CM_ID_INVALID;
+	wlan_cm_id cm_id;
+	enum cm_roam_failure_policy policy;
+	struct wlan_mlme_psoc_ext_obj *mlme_obj;
 	struct cnx_mgr *cm_ctx;
-	struct cm_roam_req *roam_req = NULL;
 
 	vdev = wlan_objmgr_get_vdev_by_id_from_psoc(psoc,
 						    vdev_id,
@@ -1486,16 +1417,27 @@ QDF_STATUS cm_fw_roam_invoke_fail(struct wlan_objmgr_psoc *psoc,
 		goto error;
 	}
 
-	roam_req = cm_get_first_roam_command(vdev);
-	if (roam_req)
-		cm_id = roam_req->cm_id;
-
-	status = cm_sm_deliver_event(vdev, WLAN_CM_SM_EV_ROAM_INVOKE_FAIL,
-				     sizeof(wlan_cm_id), &cm_id);
+	cm_lock_acquire(cm_ctx);
+	cm_id = cm_get_first_roam_command_id(cm_ctx);
+	policy = cm_ctx->invoke_failure_policy;
+	cm_ctx->invoke_failure_policy = CM_ROAM_KEEP_LINK;
+	status = cm_sm_deliver_event_sync(cm_ctx, WLAN_CM_SM_EV_ROAM_INVOKE_FAIL,
+					  sizeof(cm_id), &cm_id);
 	if (QDF_IS_STATUS_ERROR(status))
 		cm_remove_cmd(cm_ctx, &cm_id);
+	cm_lock_release(cm_ctx);
 
-	cm_disconnect_roam_invoke_fail(vdev, cm_id);
+	mlme_obj = mlme_get_psoc_ext_obj(psoc);
+	if (!mlme_obj || !wlan_cm_get_rso_config(vdev))
+		goto error;
+
+	mlme_debug(CM_PREFIX_FMT "roam invoke failure policy %d",
+		   CM_PREFIX_REF(vdev_id, cm_id), policy);
+	if (policy == CM_ROAM_DISCONNECT_ON_FAILURE ||
+	    (policy == CM_ROAM_CHECK_NUD_POLICY &&
+	     mlme_obj->cfg.lfr.disconnect_on_nud_roam_invoke_fail))
+		mlo_disconnect(vdev, CM_ROAM_DISCONNECT,
+			       REASON_USER_TRIGGERED_ROAM_FAILURE, NULL);
 error:
 	wlan_objmgr_vdev_release_ref(vdev, WLAN_MLME_SB_ID);
 	return status;
@@ -1578,7 +1520,6 @@ static QDF_STATUS cm_handle_ho_fail(struct scheduler_msg *msg)
 	struct cnx_mgr *cm_ctx;
 	wlan_cm_id cm_id = CM_ID_INVALID;
 	struct reject_ap_info ap_info;
-	struct cm_roam_req *roam_req = NULL;
 	struct wlan_mlme_psoc_ext_obj *mlme_obj;
 	struct wlan_objmgr_psoc *psoc;
 
@@ -1621,11 +1562,9 @@ static QDF_STATUS cm_handle_ho_fail(struct scheduler_msg *msg)
 		goto error;
 	}
 
-	roam_req = cm_get_first_roam_command(vdev);
-	if (roam_req) {
+	cm_id = cm_get_first_roam_command_id(cm_ctx);
+	if (cm_id != CM_ID_INVALID)
 		mlme_debug("Roam req found, get cm id to remove it, before disconnect");
-		cm_id = roam_req->cm_id;
-	}
 	/* CPU freq is boosted during roam sync to improve roam latency,
 	 * upon HO failure reset that request to restore cpu freq back to normal
 	 */

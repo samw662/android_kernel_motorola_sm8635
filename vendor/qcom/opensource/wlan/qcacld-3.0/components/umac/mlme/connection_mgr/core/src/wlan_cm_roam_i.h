@@ -88,17 +88,6 @@ cm_update_scan_mlme_on_roam(struct wlan_objmgr_vdev *vdev,
 			    enum scan_entry_connection_state state);
 
 /**
- * cm_abort_fw_roam() - abort fw roaming
- *
- * @cm_ctx: Connection mgr context
- * @cm_id: CM command id
- *
- * Return: qdf status
- */
-QDF_STATUS cm_abort_fw_roam(struct cnx_mgr *cm_ctx,
-			    wlan_cm_id cm_id);
-
-/**
  * cm_fw_roam_sync_req() - Post roam sync to CM SM
  * @psoc: psoc pointer
  * @vdev_id: vdev id

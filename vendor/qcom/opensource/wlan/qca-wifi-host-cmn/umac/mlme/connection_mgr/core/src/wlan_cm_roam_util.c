@@ -255,35 +255,20 @@ bool cm_get_active_reassoc_req(struct wlan_objmgr_vdev *vdev,
 }
 #endif
 #ifdef WLAN_FEATURE_ROAM_OFFLOAD
-struct cm_roam_req *cm_get_first_roam_command(struct wlan_objmgr_vdev *vdev)
+wlan_cm_id cm_get_first_roam_command_id(struct cnx_mgr *cm_ctx)
 {
-	struct cnx_mgr *cm_ctx;
-	qdf_list_node_t *cur_node = NULL, *next_node = NULL;
-	struct cm_req *cm_req = NULL;
-	uint32_t cm_id_prefix;
-
-	cm_ctx = cm_get_cm_ctx(vdev);
-	if (!cm_ctx)
-		return NULL;
+	struct cm_req *req;
+	wlan_cm_id cm_id = CM_ID_INVALID;
 
 	cm_req_lock_acquire(cm_ctx);
-	qdf_list_peek_front(&cm_ctx->req_list, &cur_node);
-	while (cur_node) {
-		qdf_list_peek_next(&cm_ctx->req_list, cur_node, &next_node);
-
-		cm_req = qdf_container_of(cur_node, struct cm_req, node);
-		cm_id_prefix = CM_ID_GET_PREFIX((cm_req->cm_id));
-
-		if (cm_id_prefix == ROAM_REQ_PREFIX) {
-			cm_req_lock_release(cm_ctx);
-			return &cm_req->roam_req;
+	qdf_list_for_each(&cm_ctx->req_list, req, node) {
+		if (CM_ID_GET_PREFIX(req->cm_id) == ROAM_REQ_PREFIX) {
+			cm_id = req->cm_id;
+			break;
 		}
-
-		cur_node = next_node;
-		next_node = NULL;
 	}
 	cm_req_lock_release(cm_ctx);
 
-	return NULL;
+	return cm_id;
 }
 #endif

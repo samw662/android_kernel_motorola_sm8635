@@ -130,9 +130,16 @@ struct cm_connect_req {
 #endif
 };
 
+enum cm_roam_failure_policy {
+	CM_ROAM_KEEP_LINK,
+	CM_ROAM_DISCONNECT_ON_FAILURE,
+	CM_ROAM_CHECK_NUD_POLICY,
+};
+
 /**
  * struct cm_roam_req - roam req stored in connect manager
  * @cm_id: Connect manager id
+ * @failure_policy: link action if this roam invoke fails
  * @req: roam req from osif
  * @candidate_list: candidate list
  * @cur_candidate: current candidate
@@ -140,6 +147,7 @@ struct cm_connect_req {
  */
 struct cm_roam_req {
 	wlan_cm_id cm_id;
+	enum cm_roam_failure_policy failure_policy;
 	struct wlan_cm_roam_req req;
 	qdf_list_t *candidate_list;
 	struct scan_cache_node *cur_candidate;
@@ -236,6 +244,7 @@ struct cm_req_history {
  * @vdev: vdev back pointer
  * @sm: state machine
  * @active_cm_id: cm_id of the active command, if any active command present
+ * @invoke_failure_policy: last submitted invoke policy, protected by the SM lock
  * @preauth_in_progress: is roaming in preauth state, set during preauth state,
  * this is used to get which command to flush from serialization during
  * host roaming.
@@ -259,6 +268,7 @@ struct cnx_mgr {
 	struct wlan_objmgr_vdev *vdev;
 	struct cm_state_sm sm;
 	wlan_cm_id active_cm_id;
+	enum cm_roam_failure_policy invoke_failure_policy;
 	bool preauth_in_progress;
 	qdf_list_t req_list;
 #ifdef WLAN_CM_USE_SPINLOCK

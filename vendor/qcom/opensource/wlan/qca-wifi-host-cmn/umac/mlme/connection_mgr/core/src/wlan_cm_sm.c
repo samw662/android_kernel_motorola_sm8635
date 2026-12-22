@@ -64,6 +64,7 @@ static void cm_state_init_entry(void *ctx)
 {
 	struct cnx_mgr *cm_ctx = ctx;
 
+	cm_ctx->invoke_failure_policy = CM_ROAM_KEEP_LINK;
 	cm_sm_state_update(cm_ctx, WLAN_CM_S_INIT, WLAN_CM_SS_IDLE);
 }
 
@@ -193,6 +194,7 @@ static void cm_state_connecting_entry(void *ctx)
 {
 	struct cnx_mgr *cm_ctx = ctx;
 
+	cm_ctx->invoke_failure_policy = CM_ROAM_KEEP_LINK;
 	cm_sm_state_update(cm_ctx, WLAN_CM_S_CONNECTING, WLAN_CM_SS_IDLE);
 }
 
@@ -286,7 +288,10 @@ bool cm_handle_fw_roam_connected_event(struct cnx_mgr *cm_ctx, uint16_t event,
 		break;
 	case WLAN_CM_SM_EV_ROAM_ABORT:
 	case WLAN_CM_SM_EV_ROAM_INVOKE_FAIL:
+		cm_remove_cmd(cm_ctx, data);
+		break;
 	case WLAN_CM_SM_EV_ROAM_HO_FAIL:
+		cm_ctx->invoke_failure_policy = CM_ROAM_KEEP_LINK;
 		cm_remove_cmd(cm_ctx, data);
 		break;
 	case WLAN_CM_SM_EV_ROAM_START:
@@ -319,6 +324,7 @@ bool cm_handle_fw_roam_connected_event(struct cnx_mgr *cm_ctx, uint16_t event,
 			event_handled = false;
 		break;
 	case WLAN_CM_SM_EV_ROAM_DONE:
+		cm_ctx->invoke_failure_policy = CM_ROAM_KEEP_LINK;
 		cm_fw_roam_complete(cm_ctx, data);
 		break;
 	default:
@@ -456,6 +462,7 @@ static void cm_state_disconnecting_entry(void *ctx)
 {
 	struct cnx_mgr *cm_ctx = ctx;
 
+	cm_ctx->invoke_failure_policy = CM_ROAM_KEEP_LINK;
 	cm_sm_state_update(cm_ctx, WLAN_CM_S_DISCONNECTING, WLAN_CM_SS_IDLE);
 }
 
