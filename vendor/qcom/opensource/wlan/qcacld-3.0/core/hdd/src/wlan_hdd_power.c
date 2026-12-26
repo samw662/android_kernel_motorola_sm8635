@@ -533,23 +533,22 @@ void hdd_enable_ns_offload(struct hdd_adapter *adapter,
 		goto out;
 	}
 
+	vdev_id = wlan_vdev_get_id(vdev);
+
+	status = ucfg_pmo_ns_offload_check(psoc, trigger, vdev_id);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		hdd_debug("NS offload is not required");
+		goto out;
+	}
+
 	ns_req = qdf_mem_malloc(sizeof(*ns_req));
 	if (!ns_req)
 		goto out;
-
-	vdev_id = wlan_vdev_get_id(vdev);
 
 	ns_req->psoc = psoc;
 	ns_req->vdev_id = vdev_id;
 	ns_req->trigger = trigger;
 	ns_req->count = 0;
-
-	/* check if offload cache and send is required or not */
-	status = ucfg_pmo_ns_offload_check(psoc, trigger, vdev_id);
-	if (QDF_IS_STATUS_ERROR(status)) {
-		hdd_debug("NS offload is not required");
-		goto free_req;
-	}
 
 	ucfg_pmo_set_ns_offload_enable_dynamic(vdev, trigger, true);
 
@@ -1306,21 +1305,21 @@ void hdd_enable_arp_offload(struct hdd_adapter *adapter,
 
 	hdd_enter();
 
-	arp_req = qdf_mem_malloc(sizeof(*arp_req));
-	if (!arp_req)
-		return;
-
-	vdev_id =  wlan_vdev_get_id(vdev);
-
-	arp_req->psoc = psoc;
-	arp_req->vdev_id = vdev_id;
-	arp_req->trigger = trigger;
+	vdev_id = wlan_vdev_get_id(vdev);
 
 	status = ucfg_pmo_check_arp_offload(psoc, trigger, vdev_id);
 	if (QDF_IS_STATUS_ERROR(status)) {
 		hdd_debug("ARP offload not required");
-		goto free_req;
+		return;
 	}
+
+	arp_req = qdf_mem_malloc(sizeof(*arp_req));
+	if (!arp_req)
+		return;
+
+	arp_req->psoc = psoc;
+	arp_req->vdev_id = vdev_id;
+	arp_req->trigger = trigger;
 
 	if (ucfg_pmo_get_arp_ns_offload_dynamic_disable(vdev)) {
 		hdd_debug("Dynamic arp ns offload disabled");
