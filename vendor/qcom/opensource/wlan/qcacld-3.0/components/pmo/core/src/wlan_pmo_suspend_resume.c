@@ -499,14 +499,14 @@ static QDF_STATUS pmo_core_psoc_configure_suspend(struct wlan_objmgr_psoc *psoc,
 
 	psoc_ctx = pmo_psoc_get_priv(psoc);
 
-	if (is_runtime_pm)
-		pmo_core_enable_runtime_pm_offloads(psoc);
-
 	hif_ctx = pmo_core_psoc_get_hif_handle(psoc);
 	if (!hif_ctx) {
 		pmo_err("Invalid hif ctx");
 		return QDF_STATUS_E_NULL_VALUE;
 	}
+	if (is_runtime_pm)
+		pmo_core_enable_runtime_pm_offloads(psoc);
+
 	tgt_info = hif_get_target_info_handle(hif_ctx);
 
 	if ((is_runtime_pm) ||
