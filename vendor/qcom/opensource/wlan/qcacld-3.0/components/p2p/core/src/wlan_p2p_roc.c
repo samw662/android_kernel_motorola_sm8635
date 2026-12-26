@@ -335,6 +335,8 @@ static QDF_STATUS p2p_destroy_roc_ctx(struct p2p_roc_context *roc_ctx,
 			p2p_err("Failed to remove roc req, status %d", status);
 	}
 
+	if (roc_ctx->runtime_pm_held)
+		qdf_runtime_pm_allow_suspend(&p2p_soc_obj->roc_runtime_lock);
 	qdf_idr_remove(&p2p_soc_obj->p2p_idr, roc_ctx->id);
 	qdf_mem_free(roc_ctx);
 
@@ -356,6 +358,9 @@ static QDF_STATUS p2p_execute_cancel_roc_req(
 	QDF_STATUS status;
 	struct p2p_soc_priv_obj *p2p_soc_obj = roc_ctx->p2p_soc_obj;
 
+	if (roc_ctx->roc_state == ROC_STATE_CANCEL_IN_PROG)
+		return QDF_STATUS_SUCCESS;
+
 	p2p_debug("p2p execute cancel roc req");
 
 	roc_ctx->roc_state = ROC_STATE_CANCEL_IN_PROG;
@@ -370,6 +375,7 @@ static QDF_STATUS p2p_execute_cancel_roc_req(
 			status, roc_ctx);
 		qdf_mc_timer_destroy(&roc_ctx->roc_timer);
 		p2p_mgmt_rx_ops(p2p_soc_obj->soc, false);
+		p2p_soc_obj->cur_roc_vdev_id = P2P_INVALID_VDEV_ID;
 		p2p_destroy_roc_ctx(roc_ctx, true, true);
 		return status;
 	}
@@ -442,7 +448,8 @@ static QDF_STATUS p2p_execute_roc_req(struct p2p_roc_context *roc_ctx)
 		  roc_ctx->roc_type, roc_ctx->roc_state);
 
 	/* prevent runtime suspend */
-	qdf_runtime_pm_prevent_suspend(&p2p_soc_obj->roc_runtime_lock);
+	status = qdf_runtime_pm_prevent_suspend(&p2p_soc_obj->roc_runtime_lock);
+	roc_ctx->runtime_pm_held = QDF_IS_STATUS_SUCCESS(status);
 
 	status = qdf_mc_timer_init(&roc_ctx->roc_timer,
 			QDF_TIMER_TYPE_SW, p2p_roc_timeout,
@@ -463,8 +470,6 @@ static QDF_STATUS p2p_execute_roc_req(struct p2p_roc_context *roc_ctx)
 fail:
 	if (status != QDF_STATUS_SUCCESS) {
 		p2p_destroy_roc_ctx(roc_ctx, true, true);
-		qdf_runtime_pm_allow_suspend(
-			&p2p_soc_obj->roc_runtime_lock);
 		return status;
 	}
 
@@ -521,7 +526,8 @@ static struct p2p_roc_context *p2p_find_roc_ctx(
 static QDF_STATUS p2p_process_scan_start_evt(
 	struct p2p_roc_context *roc_ctx)
 {
-	roc_ctx->roc_state = ROC_STATE_STARTED;
+	if (roc_ctx->roc_state != ROC_STATE_CANCEL_IN_PROG)
+		roc_ctx->roc_state = ROC_STATE_STARTED;
 	p2p_debug("scan started, scan id:%d", roc_ctx->scan_id);
 
 	return QDF_STATUS_SUCCESS;
@@ -542,18 +548,17 @@ static QDF_STATUS p2p_process_ready_on_channel_evt(
 {
 	uint64_t cookie;
 	struct p2p_soc_priv_obj *p2p_soc_obj;
-	QDF_STATUS status;
+	QDF_STATUS status = QDF_STATUS_SUCCESS;
 
 	p2p_soc_obj = roc_ctx->p2p_soc_obj;
-	roc_ctx->roc_state = ROC_STATE_ON_CHAN;
-
-	p2p_debug("scan_id:%d, roc_state:%d", roc_ctx->scan_id,
-		  roc_ctx->roc_state);
-
-	status = qdf_mc_timer_start(&roc_ctx->roc_timer,
-		(roc_ctx->duration + P2P_EVENT_PROPAGATE_TIME));
-	if (status != QDF_STATUS_SUCCESS)
-		p2p_err("Remain on Channel timer start failed");
+	if (roc_ctx->roc_state != ROC_STATE_CANCEL_IN_PROG) {
+		roc_ctx->roc_state = ROC_STATE_ON_CHAN;
+		status = qdf_mc_timer_start(&roc_ctx->roc_timer,
+					    roc_ctx->duration +
+					    P2P_EVENT_PROPAGATE_TIME);
+		if (QDF_IS_STATUS_ERROR(status))
+			p2p_err("Remain on Channel timer start failed");
+	}
 	if (roc_ctx->roc_type == USER_REQUESTED) {
 		p2p_debug("user required roc, send roc event");
 		status = p2p_send_roc_event(roc_ctx,
@@ -584,10 +589,6 @@ static QDF_STATUS p2p_process_scan_complete_evt(
 	struct p2p_soc_priv_obj *p2p_soc_obj = roc_ctx->p2p_soc_obj;
 
 	p2p_debug("vdev_id:%d scan_id:%d", roc_ctx->vdev_id, roc_ctx->scan_id);
-
-	/* allow runtime suspend */
-	qdf_runtime_pm_allow_suspend(&p2p_soc_obj->roc_runtime_lock);
-
 
 	status = qdf_mc_timer_stop_sync(&roc_ctx->roc_timer);
 	if (QDF_IS_STATUS_ERROR(status))
@@ -812,6 +813,7 @@ QDF_STATUS p2p_process_cleanup_roc_queue(
 {
 	uint32_t vdev_id;
 	uint8_t count = 0;
+	QDF_STATUS result = QDF_STATUS_SUCCESS;
 	QDF_STATUS status, ret;
 	struct p2p_roc_context *roc_ctx;
 	qdf_list_node_t *p_node;
@@ -848,10 +850,15 @@ QDF_STATUS p2p_process_cleanup_roc_queue(
 			ret = qdf_list_remove_node(
 					&p2p_soc_obj->roc_q,
 					(qdf_list_node_t *)roc_ctx);
-			if (ret == QDF_STATUS_SUCCESS)
+			if (ret == QDF_STATUS_SUCCESS) {
+				if (roc_ctx->roc_type == USER_REQUESTED)
+					qdf_idr_remove(&p2p_soc_obj->p2p_idr,
+						       roc_ctx->id);
 				qdf_mem_free(roc_ctx);
-			else
+			} else {
+				result = ret;
 				p2p_err("Failed to remove roc ctx from queue");
+			}
 		}
 	}
 
@@ -875,9 +882,13 @@ QDF_STATUS p2p_process_cleanup_roc_queue(
 		if ((roc_ctx->roc_state != ROC_STATE_IDLE) &&
 		    ((vdev_id == P2P_INVALID_VDEV_ID) ||
 		     (vdev_id == roc_ctx->vdev_id))) {
-			if (roc_ctx->roc_state !=
-			    ROC_STATE_CANCEL_IN_PROG)
-				p2p_execute_cancel_roc_req(roc_ctx);
+			if (roc_ctx->roc_state != ROC_STATE_CANCEL_IN_PROG) {
+				ret = p2p_execute_cancel_roc_req(roc_ctx);
+				if (QDF_IS_STATUS_ERROR(ret)) {
+					result = ret;
+					continue;
+				}
+			}
 
 			count++;
 		}
@@ -887,7 +898,7 @@ QDF_STATUS p2p_process_cleanup_roc_queue(
 	if (!count)
 		qdf_event_set(&p2p_soc_obj->cleanup_roc_done);
 
-	return QDF_STATUS_SUCCESS;
+	return result;
 }
 
 QDF_STATUS p2p_process_roc_req(struct p2p_roc_context *roc_ctx)
@@ -980,6 +991,11 @@ void p2p_scan_event_cb(struct wlan_objmgr_vdev *vdev,
 		p2p_err("Failed to find valid P2P roc context");
 		return;
 	}
+
+	if (event->requester != p2p_soc_obj->scan_req_id ||
+	    event->scan_id != curr_roc_ctx->scan_id ||
+	    event->vdev_id != curr_roc_ctx->vdev_id)
+		return;
 
 	qdf_mtrace(QDF_MODULE_ID_SCAN, QDF_MODULE_ID_P2P, event->type,
 		   event->vdev_id, event->scan_id);

@@ -87,6 +87,7 @@ enum roc_state {
  * @roc_type:    RoC type  User requested or internal
  * @roc_timer:   RoC timer
  * @roc_state:   Roc state
+ * @runtime_pm_held: successful runtime PM acquisition for this ROC
  * @id:          identifier of roc
  */
 struct p2p_roc_context {
@@ -102,6 +103,7 @@ struct p2p_roc_context {
 	qdf_mc_timer_t roc_timer;
 	enum roc_state roc_state;
 	int32_t id;
+	bool runtime_pm_held;
 };
 
 /**
