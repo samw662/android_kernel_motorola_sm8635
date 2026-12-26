@@ -24,6 +24,7 @@
 #include <wlan_mgmt_txrx_utils_api.h>
 #include <wlan_scan_public_structs.h>
 #include <wlan_scan_api.h>
+#include "wlan_osif_request_manager.h"
 #include <wlan_objmgr_psoc_obj.h>
 #include <wlan_objmgr_global_obj.h>
 #include <wlan_objmgr_pdev_obj.h>
@@ -338,6 +339,18 @@ static QDF_STATUS p2p_destroy_roc_ctx(struct p2p_roc_context *roc_ctx,
 	if (roc_ctx->runtime_pm_held)
 		qdf_runtime_pm_allow_suspend(&p2p_soc_obj->roc_runtime_lock);
 	qdf_idr_remove(&p2p_soc_obj->p2p_idr, roc_ctx->id);
+	if (roc_ctx->cleanup_waiting) {
+		struct osif_request *request;
+		QDF_STATUS *result;
+
+		request = osif_request_get(roc_ctx->cleanup_cookie);
+		if (request) {
+			result = osif_request_priv(request);
+			*result = up_layer_event ? QDF_STATUS_E_FAILURE : status;
+			osif_request_complete(request);
+			osif_request_put(request);
+		}
+	}
 	qdf_mem_free(roc_ctx);
 
 	return status;
@@ -826,6 +839,8 @@ QDF_STATUS p2p_process_cleanup_roc_queue(
 
 	p2p_soc_obj = param->p2p_soc_obj;
 	vdev_id = param->vdev_id;
+	if (param->suspend)
+		result = param->tx_status;
 
 	p2p_debug("clean up idle roc request, roc queue size:%d, vdev id:%d",
 		  qdf_list_size(&p2p_soc_obj->roc_q), vdev_id);
@@ -890,13 +905,28 @@ QDF_STATUS p2p_process_cleanup_roc_queue(
 				}
 			}
 
+			if (param->suspend && QDF_IS_STATUS_SUCCESS(result)) {
+				struct osif_request *prior = NULL;
+
+				if (roc_ctx->cleanup_waiting)
+					prior = osif_request_get(roc_ctx->cleanup_cookie);
+				if (prior) {
+					osif_request_put(prior);
+					return QDF_STATUS_E_BUSY;
+				}
+				roc_ctx->cleanup_cookie = param->cookie;
+				roc_ctx->cleanup_waiting = true;
+			}
 			count++;
 		}
 	}
 
 	p2p_debug("count %d", count);
-	if (!count)
+	if (!count && !param->suspend)
 		qdf_event_set(&p2p_soc_obj->cleanup_roc_done);
+
+	if (count && param->suspend && QDF_IS_STATUS_SUCCESS(result))
+		return QDF_STATUS_E_PENDING;
 
 	return result;
 }

@@ -2559,8 +2559,8 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
 		hdd_adapter_dev_put_debug(adapter, dbgid);
 	}
 	/* p2p cleanup task based on scheduler */
-	ucfg_p2p_cleanup_tx_by_psoc(hdd_ctx->psoc);
-	ucfg_p2p_cleanup_roc_by_psoc(hdd_ctx->psoc);
+	if (QDF_IS_STATUS_ERROR(ucfg_p2p_suspend_cleanup(hdd_ctx->psoc)))
+		return -EAGAIN;
 
 	if (hdd_is_connection_in_progress(NULL, NULL)) {
 		hdd_err_rl("Connection is in progress, rejecting suspend");

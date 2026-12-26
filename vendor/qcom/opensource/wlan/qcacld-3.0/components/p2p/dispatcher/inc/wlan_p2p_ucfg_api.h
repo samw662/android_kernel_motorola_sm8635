@@ -239,6 +239,8 @@ QDF_STATUS ucfg_p2p_cleanup_roc_by_vdev(struct wlan_objmgr_vdev *vdev);
  */
 QDF_STATUS ucfg_p2p_cleanup_roc_by_psoc(struct wlan_objmgr_psoc *psoc);
 
+QDF_STATUS ucfg_p2p_suspend_cleanup(struct wlan_objmgr_psoc *psoc);
+
 /**
  * ucfg_p2p_cleanup_tx_by_vdev() - Cleanup tx request by vdev
  * @vdev: pointer to vdev object

@@ -88,6 +88,8 @@ enum roc_state {
  * @roc_timer:   RoC timer
  * @roc_state:   Roc state
  * @runtime_pm_held: successful runtime PM acquisition for this ROC
+ * @cleanup_waiting: suspend cleanup attached to this ROC
+ * @cleanup_cookie: opaque request cookie, valid even when zero
  * @id:          identifier of roc
  */
 struct p2p_roc_context {
@@ -104,6 +106,8 @@ struct p2p_roc_context {
 	enum roc_state roc_state;
 	int32_t id;
 	bool runtime_pm_held;
+	bool cleanup_waiting;
+	void *cleanup_cookie;
 };
 
 /**
@@ -118,10 +122,16 @@ struct cancel_roc_context {
 
 /**
  * struct p2p_cleanup_param - p2p cleanup parameters
+ * @suspend: transaction owns its completion instead of the psoc event
+ * @cookie: suspend request cookie
+ * @tx_status: outcome of the preceding suspend TX phase
  * @p2p_soc_obj:      Pointer to SoC global p2p private object
  * @vdev_id:          vdev id
  */
 struct p2p_cleanup_param {
+	QDF_STATUS tx_status;
+	bool suspend;
+	void *cookie;
 	struct p2p_soc_priv_obj *p2p_soc_obj;
 	uint32_t vdev_id;
 };

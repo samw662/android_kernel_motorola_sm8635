@@ -2088,6 +2088,7 @@ QDF_STATUS p2p_process_cleanup_tx_queue(struct p2p_cleanup_param *param)
 	struct p2p_soc_priv_obj *p2p_soc_obj;
 	uint32_t vdev_id;
 	QDF_STATUS status, ret;
+	QDF_STATUS result = QDF_STATUS_SUCCESS;
 
 	if (!param || !(param->p2p_soc_obj)) {
 		p2p_err("Invalid cleanup param");
@@ -2111,12 +2112,16 @@ QDF_STATUS p2p_process_cleanup_tx_queue(struct p2p_cleanup_param *param)
 			ret = qdf_list_remove_node(&p2p_soc_obj->tx_q_roc,
 						   &curr_tx_ctx->node);
 			if (ret == QDF_STATUS_SUCCESS) {
-				p2p_send_tx_conf(curr_tx_ctx, false);
+				ret = p2p_send_tx_conf(curr_tx_ctx, false);
+				if (QDF_IS_STATUS_ERROR(ret))
+					result = ret;
 				qdf_mem_free(curr_tx_ctx->buf);
 				qdf_mem_free(curr_tx_ctx);
-			} else
+			} else {
+				result = ret;
 				p2p_err("remove %pK from roc_q fail",
 					curr_tx_ctx);
+			}
 		}
 	}
 
@@ -2135,18 +2140,23 @@ QDF_STATUS p2p_process_cleanup_tx_queue(struct p2p_cleanup_param *param)
 						   &curr_tx_ctx->node);
 			if (ret == QDF_STATUS_SUCCESS) {
 				p2p_disable_tx_timer(curr_tx_ctx);
-				p2p_send_tx_conf(curr_tx_ctx, false);
+				ret = p2p_send_tx_conf(curr_tx_ctx, false);
+				if (QDF_IS_STATUS_ERROR(ret))
+					result = ret;
 				qdf_mem_free(curr_tx_ctx->buf);
 				qdf_mem_free(curr_tx_ctx);
-			} else
+			} else {
+				result = ret;
 				p2p_err("remove %pK from roc_q fail",
 					curr_tx_ctx);
+			}
 		}
 	}
 
-	qdf_event_set(&p2p_soc_obj->cleanup_tx_done);
+	if (!param->suspend)
+		qdf_event_set(&p2p_soc_obj->cleanup_tx_done);
 
-	return QDF_STATUS_SUCCESS;
+	return param->suspend ? result : QDF_STATUS_SUCCESS;
 }
 
 bool p2p_check_random_mac(struct wlan_objmgr_psoc *soc, uint32_t vdev_id,

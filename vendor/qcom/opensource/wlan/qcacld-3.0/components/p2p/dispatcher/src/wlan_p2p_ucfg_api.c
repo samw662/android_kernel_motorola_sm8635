@@ -25,6 +25,7 @@
 #include <wlan_objmgr_psoc_obj.h>
 #include <wlan_objmgr_vdev_obj.h>
 #include <scheduler_api.h>
+#include "wlan_osif_request_manager.h"
 #include "wlan_p2p_public_struct.h"
 #include "wlan_p2p_ucfg_api.h"
 #include "wlan_p2p_api.h"
@@ -248,6 +249,104 @@ QDF_STATUS ucfg_p2p_cleanup_roc_by_psoc(struct wlan_objmgr_psoc *psoc)
 	}
 
 	return p2p_cleanup_roc(obj, NULL, true);
+}
+
+static QDF_STATUS p2p_suspend_cleanup_finish(struct scheduler_msg *msg,
+					     bool execute)
+{
+	struct p2p_cleanup_param *param = msg->bodyptr;
+	struct wlan_objmgr_psoc *psoc = param->p2p_soc_obj->soc;
+	struct osif_request *request = osif_request_get(param->cookie);
+	QDF_STATUS status = QDF_STATUS_E_FAILURE;
+	QDF_STATUS *result;
+
+	if (request) {
+		if (execute && param->p2p_soc_obj->start_param) {
+			param->tx_status = p2p_process_cleanup_tx_queue(param);
+			status = p2p_process_cleanup_roc_queue(param);
+		}
+		if (status != QDF_STATUS_E_PENDING) {
+			result = osif_request_priv(request);
+			*result = status;
+			osif_request_complete(request);
+		}
+		osif_request_put(request);
+	}
+	qdf_mem_free(param);
+	wlan_objmgr_psoc_release_ref(psoc, WLAN_P2P_ID);
+
+	return QDF_STATUS_SUCCESS;
+}
+
+static QDF_STATUS p2p_suspend_cleanup_dispatch(struct scheduler_msg *msg)
+{
+	return p2p_suspend_cleanup_finish(msg, true);
+}
+
+static QDF_STATUS p2p_suspend_cleanup_flush(struct scheduler_msg *msg)
+{
+	return p2p_suspend_cleanup_finish(msg, false);
+}
+
+QDF_STATUS ucfg_p2p_suspend_cleanup(struct wlan_objmgr_psoc *psoc)
+{
+	static const struct osif_request_params params = {
+		.priv_size = sizeof(QDF_STATUS),
+		.timeout_ms = P2P_WAIT_CLEANUP_ROC,
+	};
+	struct scheduler_msg msg = {
+		.callback = p2p_suspend_cleanup_dispatch,
+		.flush_callback = p2p_suspend_cleanup_flush,
+	};
+	struct osif_request *request;
+	struct p2p_soc_priv_obj *obj;
+	struct p2p_cleanup_param *param;
+	QDF_STATUS status;
+
+	status = wlan_objmgr_psoc_try_get_ref(psoc, WLAN_P2P_ID);
+	if (QDF_IS_STATUS_ERROR(status))
+		return status;
+
+	obj = wlan_objmgr_psoc_get_comp_private_obj(psoc, WLAN_UMAC_COMP_P2P);
+	if (!obj) {
+		wlan_objmgr_psoc_release_ref(psoc, WLAN_P2P_ID);
+		return QDF_STATUS_E_INVAL;
+	}
+	p2p_del_all_rand_mac_soc(psoc);
+	status = QDF_STATUS_E_NOMEM;
+	request = osif_request_alloc(&params);
+	if (!request)
+		goto recover;
+	param = qdf_mem_malloc(sizeof(*param));
+	if (!param)
+		goto put_request;
+	param->p2p_soc_obj = obj;
+	param->vdev_id = P2P_INVALID_VDEV_ID;
+	param->cookie = osif_request_cookie(request);
+	param->suspend = true;
+	msg.bodyptr = param;
+	status = scheduler_post_message(QDF_MODULE_ID_P2P, QDF_MODULE_ID_P2P,
+					QDF_MODULE_ID_OS_IF, &msg);
+	if (QDF_IS_STATUS_ERROR(status))
+		goto free_param;
+
+	if (osif_request_wait_for_response(request))
+		status = QDF_STATUS_E_TIMEOUT;
+	else
+		status = *(QDF_STATUS *)osif_request_priv(request);
+	osif_request_put(request);
+	return status;
+
+free_param:
+	qdf_mem_free(param);
+put_request:
+	osif_request_put(request);
+recover:
+	/* No transaction was published. Still attempt both legacy cleanups. */
+	p2p_cleanup_tx_sync(obj, NULL);
+	p2p_cleanup_roc(obj, NULL, true);
+	wlan_objmgr_psoc_release_ref(psoc, WLAN_P2P_ID);
+	return status;
 }
 
 QDF_STATUS ucfg_p2p_cleanup_tx_by_vdev(struct wlan_objmgr_vdev *vdev)
