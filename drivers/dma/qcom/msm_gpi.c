@@ -17,6 +17,7 @@
 #include <linux/iopoll.h>
 #include <linux/ipc_logging.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -650,6 +651,16 @@ struct gpii {
 	bool is_resumed;
 	/* Diagnostic-only state; never consulted by recovery. */
 	unsigned long diag_failed;
+	/* TEST88: first event-allocation failure, separate from generic failures. */
+	unsigned long diag88_failed;
+	atomic_t diag88_irq_count;
+	u64 diag88_irq_ns;
+	u64 diag88_event_ns;
+	u32 diag88_irq_type;
+	u32 diag88_event_source;
+	u32 diag88_event_config;
+	u64 diag88_resume_ns;
+	u64 diag88_restore_ns;
 	u32 diag_irq_type;
 	u32 diag_irq_source;
 	u32 diag_irq_state;
@@ -1737,6 +1748,39 @@ static void gpi_diag_cmd_failure(struct gpii *gpii, struct gpii_chan *gpii_chan,
 }
 
 /* Sends gpii event or channel command */
+struct gpi_diag88_regs {
+	u32 type, type_mask, ev_src, ev_mask, ch_src, ch_mask;
+	u32 glob_status, glob_enable, gpii_status, gpii_enable, ev_config;
+};
+
+/* Registers already read by the ISR or the driver's debug register dump. */
+static void gpi_diag88_read(struct gpii *gpii, struct gpi_diag88_regs *r)
+{
+	u32 id = gpii->gpii_id;
+
+	r->type = gpi_read_reg(gpii, gpii->regs + GPI_GPII_n_CNTXT_TYPE_IRQ_OFFS(id));
+	r->type_mask = gpi_read_reg(gpii, gpii->regs + GPI_GPII_n_CNTXT_TYPE_IRQ_MSK_OFFS(id));
+	r->ev_src = gpi_read_reg(gpii, gpii->regs + GPI_GPII_n_CNTXT_SRC_EV_CH_IRQ_OFFS(id));
+	r->ev_mask = gpi_read_reg(gpii, gpii->regs + GPI_GPII_n_CNTXT_SRC_EV_CH_IRQ_MSK_OFFS(id));
+	r->ch_src = gpi_read_reg(gpii, gpii->regs + GPI_GPII_n_CNTXT_SRC_GPII_CH_IRQ_OFFS(id));
+	r->ch_mask = gpi_read_reg(gpii, gpii->regs + GPI_GPII_n_CNTXT_SRC_CH_IRQ_MSK_OFFS(id));
+	r->glob_status = gpi_read_reg(gpii, gpii->regs + GPI_GPII_n_CNTXT_GLOB_IRQ_STTS_OFFS(id));
+	r->glob_enable = gpi_read_reg(gpii, gpii->regs + GPI_GPII_n_CNTXT_GLOB_IRQ_EN_OFFS(id));
+	r->gpii_status = gpi_read_reg(gpii, gpii->regs + GPI_GPII_n_CNTXT_GPII_IRQ_STTS_OFFS(id));
+	r->gpii_enable = gpi_read_reg(gpii, gpii->regs + GPI_GPII_n_CNTXT_GPII_IRQ_EN_OFFS(id));
+	r->ev_config = gpi_read_reg(gpii, gpii->ev_cntxt_base_reg + CNTXT_0_CONFIG);
+}
+
+static void gpi_diag88_print_regs(struct gpii *gpii, const char *when,
+				 const struct gpi_diag88_regs *r)
+{
+	dev_err(gpii->gpi_dev->dev,
+		"CTWO88 gpii=%u hw_%s type=%#x type_mask=%#x ev_src=%#x ev_mask=%#x ch_src=%#x ch_mask=%#x glob_status=%#x glob_en=%#x gpii_status=%#x gpii_en=%#x ev_config=%#x\n",
+		gpii->gpii_id, when, r->type, r->type_mask, r->ev_src, r->ev_mask,
+		r->ch_src, r->ch_mask, r->glob_status, r->glob_enable,
+		r->gpii_status, r->gpii_enable, r->ev_config);
+}
+
 static int gpi_send_cmd(struct gpii *gpii,
 			struct gpii_chan *gpii_chan,
 			enum gpi_cmd gpi_cmd)
@@ -1746,6 +1790,10 @@ static int gpi_send_cmd(struct gpii *gpii,
 	u32 offset, irq_stat;
 	unsigned long timeout;
 	void __iomem *cmd_reg;
+	struct gpi_diag88_regs before, after;
+	u64 diag_init_ns = 0, diag_submit_ns = 0, diag_end_ns;
+	int diag_irq_before = 0;
+	bool diag88;
 
 	if (gpi_cmd >= GPI_MAX_CMD)
 		return -EINVAL;
@@ -1755,6 +1803,14 @@ static int gpi_send_cmd(struct gpii *gpii,
 	GPII_INFO(gpii, chid,
 		  "sending cmd: %s\n", TO_GPI_CMD_STR(gpi_cmd));
 
+	/* Only observe GPII1 event allocation until its first failure. */
+	diag88 = gpii->gpii_id == 1 && gpi_cmd == GPI_EV_CMD_ALLOCATE &&
+		 !test_bit(0, &gpii->diag88_failed);
+	if (diag88) {
+		gpi_diag88_read(gpii, &before);
+		diag_irq_before = atomic_read(&gpii->diag88_irq_count);
+		diag_init_ns = ktime_get_mono_fast_ns();
+	}
 	/* send opcode and wait for completion */
 	reinit_completion(&gpii->cmd_completion);
 	gpii->gpi_cmd = gpi_cmd;
@@ -1767,9 +1823,32 @@ static int gpi_send_cmd(struct gpii *gpii,
 	cmd = IS_CHAN_CMD(gpi_cmd) ?
 		GPI_GPII_n_CH_CMD(gpi_cmd_info[gpi_cmd].opcode, chid) :
 		GPI_GPII_n_EV_CH_CMD(gpi_cmd_info[gpi_cmd].opcode, 0);
+	if (diag88)
+		diag_submit_ns = ktime_get_mono_fast_ns();
 	gpi_write_reg(gpii, cmd_reg, cmd);
 	timeout = wait_for_completion_timeout(&gpii->cmd_completion,
 			msecs_to_jiffies(gpi_cmd_info[gpi_cmd].timeout_ms));
+
+	if (diag88 && (!timeout || gpii->ev_state != gpi_cmd_info[gpi_cmd].state) &&
+	    !test_and_set_bit(0, &gpii->diag88_failed)) {
+		diag_end_ns = ktime_get_mono_fast_ns();
+		gpi_diag88_read(gpii, &after);
+		dev_err(gpii->gpi_dev->dev,
+			"CTWO88 gpii=%u cmd=EV_ALLOCATE completed=%u expected=%u cached_ev=%u irq=%d configured=%u pm=%u resumed=%u alloc_ev=%u alloc_ch=%u\n",
+			gpii->gpii_id, !!timeout, gpi_cmd_info[gpi_cmd].state,
+			gpii->ev_state, gpii->irq, gpii->configured_irq,
+			gpii->pm_state, gpii->is_resumed, gpii->restore_event_allocated,
+			gpii->restore_channels_allocated);
+		dev_err(gpii->gpi_dev->dev,
+			"CTWO88 mono_ns resume=%llu restore=%llu completion_init=%llu submit=%llu wait_end=%llu irq_before=%d irq_after=%d last_irq=%llu last_irq_type=%#x last_ev_irq=%llu last_ev_source=%#x last_ev_config=%#x\n",
+			gpii->diag88_resume_ns, gpii->diag88_restore_ns,
+			diag_init_ns, diag_submit_ns, diag_end_ns, diag_irq_before,
+			atomic_read(&gpii->diag88_irq_count), READ_ONCE(gpii->diag88_irq_ns),
+			READ_ONCE(gpii->diag88_irq_type), READ_ONCE(gpii->diag88_event_ns),
+			READ_ONCE(gpii->diag88_event_source), READ_ONCE(gpii->diag88_event_config));
+		gpi_diag88_print_regs(gpii, "before", &before);
+		gpi_diag88_print_regs(gpii, "after", &after);
+	}
 
 	dev_info_ratelimited(gpii->gpi_dev->dev,
 		"CTWO_GPI completion gpii=%u cmd=%s ch=%u completed=%u expected=%u cached=%u irq_last=%#x source=%#x irq_ch=%u raw=%#x\n",
@@ -2184,6 +2263,11 @@ static irqreturn_t gpi_handle_irq(int irq, void *data)
 
 	offset = GPI_GPII_n_CNTXT_TYPE_IRQ_OFFS(gpii->gpii_id);
 	type = gpi_read_reg(gpii, gpii->regs + offset);
+	if (gpii->gpii_id == 1 && !test_bit(0, &gpii->diag88_failed)) {
+		WRITE_ONCE(gpii->diag88_irq_ns, ktime_get_mono_fast_ns());
+		WRITE_ONCE(gpii->diag88_irq_type, type);
+		atomic_inc(&gpii->diag88_irq_count);
+	}
 
 	do {
 		WRITE_ONCE(gpii->diag_irq_type, type);
@@ -2220,6 +2304,11 @@ static irqreturn_t gpi_handle_irq(int irq, void *data)
 			gpi_write_reg(gpii, gpii->regs + offset, ev_ch_irq);
 			ev_state = gpi_read_reg(gpii, gpii->ev_cntxt_base_reg +
 						CNTXT_0_CONFIG);
+			if (gpii->gpii_id == 1 && !test_bit(0, &gpii->diag88_failed)) {
+				WRITE_ONCE(gpii->diag88_event_ns, ktime_get_mono_fast_ns());
+				WRITE_ONCE(gpii->diag88_event_source, ev_ch_irq);
+				WRITE_ONCE(gpii->diag88_event_config, ev_state);
+			}
 			WRITE_ONCE(gpii->diag_irq_source, ev_ch_irq);
 			WRITE_ONCE(gpii->diag_irq_ch, MAX_CHANNELS_PER_GPII);
 			WRITE_ONCE(gpii->diag_irq_state, ev_state);
@@ -3663,6 +3752,8 @@ static int gpi_resume(struct dma_chan *chan)
 	GPII_INFO(gpii, gpii_chan->chid, "enter\n");
 
 	mutex_lock(&gpii->ctrl_lock);
+	if (gpii->gpii_id == 1 && !test_bit(0, &gpii->diag88_failed))
+		gpii->diag88_resume_ns = ktime_get_mono_fast_ns();
 	gpi_diag_transition(gpii, "resume-enter", 0, gpi_ctrl->cmd);
 	if (gpii->is_resumed) {
 		GPII_ERR(gpii, gpii_chan->chid, "Already resumed\n");
@@ -3892,6 +3983,8 @@ static int gpi_deep_sleep_exit_config(struct dma_chan *chan,
 	const char *stage = "irq-config";
 
 	GPII_INFO(gpii, gpii_chan->chid, "enter\n");
+	if (gpii->gpii_id == 1 && !test_bit(0, &gpii->diag88_failed))
+		gpii->diag88_restore_ns = ktime_get_mono_fast_ns();
 
 	ret = gpi_config_interrupts(gpii, DEFAULT_IRQ_SETTINGS, 0);
 	if (ret)

@@ -11,6 +11,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/irq.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -2659,6 +2660,7 @@ static void geni_i2c_pm_diag(struct geni_i2c_dev *gi2c, const char *op, int ret)
 static int geni_i2c_gpi_resume(struct geni_i2c_dev *gi2c)
 {
 	int ret;
+	u64 diag88_start = 0;
 
 	if (!gi2c->tx_c)
 		return 0;
@@ -2666,9 +2668,19 @@ static int geni_i2c_gpi_resume(struct geni_i2c_dev *gi2c)
 	/* The TX command restores both DMA channels and the event ring. */
 	if (gi2c->is_deep_sleep)
 		gi2c->tx_ev.cmd = MSM_GPI_DEEP_SLEEP_INIT;
+	if (!strcmp(dev_name(gi2c->dev), "a80000.i2c") &&
+	    !test_bit(1, &gi2c->diag_failed))
+		diag88_start = ktime_get_mono_fast_ns();
 	geni_i2c_pm_diag(gi2c, "dma-resume-enter", 0);
 	ret = dmaengine_resume(gi2c->tx_c);
 	geni_i2c_pm_diag(gi2c, "dma-resume-result", ret);
+	if (ret && diag88_start && !test_and_set_bit(1, &gi2c->diag_failed))
+		dev_err(gi2c->dev,
+			"CTWO88 GENI first_resume_failure start_ns=%llu end_ns=%llu ret=%d target=%u deep=%u pending=%u mode=%u cmd=%u dma=%s channel=%d\n",
+			diag88_start, ktime_get_mono_fast_ns(), ret,
+			pm_suspend_target_state, gi2c->is_deep_sleep,
+			gi2c->gpi_resume_pending, gi2c->se_mode, gi2c->tx_ev.cmd,
+			dev_name(gi2c->tx_c->device->dev), gi2c->tx_c->chan_id);
 	if (ret && !test_and_set_bit(0, &gi2c->diag_failed))
 		dev_err(gi2c->dev,
 			"CTWO_GENI first-dma-resume-failure ret=%d target=%u runtime=%u mode=%u deep=%u pending=%u ctrl=%u dma=%s chan=%d\n",
