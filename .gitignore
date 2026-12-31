@@ -191,3 +191,7 @@ all_kmi_symbols
 /scripts/ctwo-toolchain.path
 /scripts/ctwo-build-provenance.py
 /scripts/ctwo-partition-capacities.json
+/build.sh
+/scripts/config.json
+/scripts/package.py
+/scripts/validate.py
